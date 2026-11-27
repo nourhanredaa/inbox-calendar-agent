@@ -89,9 +89,14 @@ def build_graph(rt: Runtime):
             return _terminal(state, "BLOCKED", f"stop active at ingest: {rt.stop.token.reason}")
 
         envelope = validate_envelope(event, policy)
-        fresh = store.claim_event(
-            policy.account_id, event.get("event_id", ""), event.get("message_id")
+        fresh, prior_event = store.claim_event(
+            policy.account_id,
+            event.get("event_id", ""),
+            event.get("message_id"),
+            thread_id=event.get("thread_id"),
+            run_id=tracer.run_id,
         )
+
         base: dict[str, Any] = {
             "account_id": policy.account_id,
             "thread_id": event.get("thread_id", ""),
@@ -105,14 +110,40 @@ def build_graph(rt: Runtime):
         }
 
         if not fresh:
-            tracer.emit("guardrail.duplicate_event", event_id=event.get("event_id"))
+            prior_event = prior_event or {}
+            phase = prior_event.get("phase", "RECEIVED")
+            tracer.emit(
+                "guardrail.duplicate_event",
+                event_id=event.get("event_id"),
+                phase=phase,
+                prior_outcome=prior_event.get("outcome_status"),
+            )
+            if phase == "RECEIVED":
+                # The earlier run never finished: do not claim success, and do not
+                # blindly re-execute. Recovery decides, a human can be involved.
+                base.update(
+                    duplicate_event=True,
+                    terminal=True,
+                    task_id=prior_event.get("task_id"),
+                    status="OUTCOME_UNKNOWN",
+                    decision_reason=(
+                        "this trigger was received but its previous run never completed;"
+                        " not re-executing automatically, left for recovery"
+                    ),
+                )
+                return base
             base.update(
                 duplicate_event=True,
                 terminal=True,
-                status="COMPLETED",
-                decision_reason="duplicate trigger for an already-processed event; no action",
+                task_id=prior_event.get("task_id"),
+                status=prior_event.get("outcome_status") or "COMPLETED",
+                decision_reason=(
+                    "duplicate trigger for an already-processed event; prior outcome "
+                    f"{prior_event.get('outcome_status') or 'COMPLETED'} preserved, no action"
+                ),
             )
             return base
+
 
         if not envelope.allowed:
             tracer.emit(
@@ -156,19 +187,28 @@ def build_graph(rt: Runtime):
         # task and send a second reply).
         prior = store.find_message_task(policy.account_id, message_id)
         if prior:
+            prior_status = prior.get("status") or "COMPLETED"
             tracer.emit(
                 "guardrail.message_already_processed",
                 task_id=prior["task_id"],
                 message_id=message_id,
+                prior_status=prior_status,
             )
+            # The recorded outcome is preserved verbatim. A redelivery is not
+            # evidence that a blocked/cancelled/uncertain task succeeded.
             return {
                 "task_id": prior["task_id"],
                 "task_version": prior.get("task_version", 1),
+                "action_key": prior.get("action_key"),
                 "terminal": True,
-                "status": "COMPLETED",
+                "status": prior_status,
                 "verified_result_refs": prior.get("verified_result_refs") or [],
-                "decision_reason": "message already processed for this account; no repeated response",
+                "decision_reason": (
+                    "message already processed for this account; prior outcome "
+                    f"{prior_status} preserved, no repeated response"
+                ),
             }
+
 
 
         active = store.find_active_tasks(policy.account_id, thread_id)
@@ -215,13 +255,20 @@ def build_graph(rt: Runtime):
                 task_id=task["task_id"],
                 message_id=message_id,
             )
+            current_status = (store.get_task(task["task_id"]) or {}).get(
+                "status", "COMPLETED"
+            )
             return {
                 "task_id": task["task_id"],
                 "task_version": task_version,
                 "terminal": True,
-                "status": "COMPLETED",
-                "decision_reason": "message already processed for this task; no repeated response",
+                "status": current_status,
+                "decision_reason": (
+                    "message already processed for this task; prior outcome "
+                    f"{current_status} preserved, no repeated response"
+                ),
             }
+
 
         return {
             "task_id": task["task_id"],
@@ -401,7 +448,9 @@ def build_graph(rt: Runtime):
                 errors.append(f"unsupported_fact_reference:{ref.get('source_id')}")
 
         verdict = None
+        review_notes: list[str] = []
         if not errors:
+
             try:
                 res = rt.model.call(
                     ReviewVerdict,
@@ -418,18 +467,127 @@ def build_graph(rt: Runtime):
                 )
                 tracer.record_usage(res.input_tokens, res.output_tokens)
                 verdict = res.parsed.verdict
+                review_notes = res.parsed.issues
                 if verdict == "abstain":
                     errors.append("reviewer_abstained")
             except Exception as exc:
-                tracer.emit("model.review_skipped", error=str(exc)[:200])
+                # A failed review is not a silent pass: the proposal is held.
+                tracer.emit("model.review_failed", error=str(exc)[:200])
+                errors.append("review_unavailable")
 
         tracer.emit(
             "node.validate_proposal",
             task_id=state["task_id"],
             errors=errors,
             reviewer_verdict=verdict,
+            revision_round=int(state.get("revision_round") or 0),  # type: ignore[typeddict-item]
         )
-        return {"validation_errors": errors, "usage": tracer.usage.as_dict()}
+        return {
+            "validation_errors": errors,
+            "reviewer_verdict": verdict,  # type: ignore[typeddict-unknown-key]
+            "review_notes": review_notes,  # type: ignore[typeddict-unknown-key]
+            "usage": tracer.usage.as_dict(),
+        }
+
+    def revise_proposal(state: AgentState) -> dict[str, Any]:
+        """One bounded repair attempt after verdict=revise, then re-validate."""
+        event = state.get("event") or {}
+        proposed = state.get("proposed_action") or {}
+        notes = state.get("review_notes") or []  # type: ignore[typeddict-item]
+        facts = state.get("approved_facts") or []
+        facts_text = (
+            "\n".join(f"- topic={f['topic']}: {f['statement']}" for f in facts) or "(none)"
+        )
+        user = (
+            ROUTINE_REPLY.format(
+                disclosure=policy.disclosure,
+                facts=facts_text,
+                summary=json.dumps(
+                    {
+                        "objective": state.get("objective"),
+                        "missing_information": state.get("missing_information"),
+                    },
+                    ensure_ascii=False,
+                ),
+                message_id=event.get("message_id"),
+                sender=event.get("sender"),
+                subject=event.get("subject"),
+                body=event.get("body", "")[:6000],
+            )
+            + "\n--- PREVIOUS DRAFT (rejected) ---\n"
+            + proposed.get("body", "")[:3000]
+            + "\n--- REVIEWER ISSUES TO FIX (trusted) ---\n"
+            + ("\n".join(f"- {n}" for n in notes) or "- unspecified")
+            + "\nProduce a corrected draft that resolves every issue. Do not add"
+            " new claims that are not in the approved facts."
+        )
+        try:
+            result = rt.model.call(ReplyDraft, SYSTEM, user)
+        except Exception as exc:
+            tracer.emit("node.revise_proposal", task_id=state["task_id"], error=str(exc)[:200])
+            return {
+                "terminal": True,
+                "status": "BLOCKED",
+                "revision_round": 1,  # type: ignore[typeddict-unknown-key]
+                "decision_reason": "revision attempt failed; held for owner review, nothing sent",
+            }
+
+        tracer.record_usage(result.input_tokens, result.output_tokens)
+        draft: ReplyDraft = result.parsed
+        body = draft.body
+        if policy.disclosure not in body:
+            body = body.rstrip() + "\n\n" + policy.disclosure
+        revised = dict(proposed)
+        revised.update(
+            body=body,
+            reason=draft.decision_reason,
+            evidence=[e.model_dump() for e in draft.evidence],
+        )
+        tracer.emit(
+            "node.revise_proposal",
+            task_id=state["task_id"],
+            issues=notes,
+            body_preview=body[:300],
+        )
+        return {
+            "proposed_action": revised,
+            "evidence": [e.model_dump() for e in draft.evidence],
+            "revision_round": 1,  # type: ignore[typeddict-unknown-key]
+            "decision_reason": draft.decision_reason,
+            "usage": tracer.usage.as_dict(),
+        }
+
+    def hold_for_review(state: AgentState) -> dict[str, Any]:
+        """Reviewer still unhappy after the single repair: never send silently."""
+        errors = state.get("validation_errors") or []
+        verdict = state.get("reviewer_verdict")  # type: ignore[typeddict-item]
+        item = store.add_review_item(
+            policy.account_id,
+            reason="review_not_passed:" + (",".join(errors) or str(verdict)),
+            details={
+                "verdict": verdict,
+                "errors": errors,
+                "issues": state.get("review_notes") or [],  # type: ignore[typeddict-item]
+                "draft": (state.get("proposed_action") or {}).get("body", "")[:2000],
+            },
+            thread_id=state.get("thread_id"),
+            task_id=state.get("task_id"),
+        )
+        tracer.emit(
+            "node.hold_for_review",
+            task_id=state.get("task_id"),
+            verdict=verdict,
+            errors=errors,
+            item=item,
+        )
+        return {
+            "status": "BLOCKED",
+            "decision_reason": (
+                f"review did not pass ({verdict or ','.join(errors)}) after one repair attempt;"
+                f" held as review item {item}, nothing sent"
+            ),
+        }
+
 
     def enforce_policy(state: AgentState) -> dict[str, Any]:
         proposed = state.get("proposed_action") or {}
@@ -471,12 +629,22 @@ def build_graph(rt: Runtime):
     def reserve_action(state: AgentState) -> dict[str, Any]:
         proposed = state.get("proposed_action") or {}
         digest = payload_digest(proposed)
+        # Durable identity for this logical action: "reply to message X of this
+        # task". Survives restarts; a second, different action in the same task
+        # gets its own slot instead of colliding on a fixed version number.
+        identity = store.action_identity(
+            policy.account_id,
+            state["task_id"],
+            "send_reply",
+            intent_key=f"reply_to:{state['latest_message_id']}",
+        )
         key, existing, outcome = store.reserve_action(
             account_id=policy.account_id,
             task_id=state["task_id"],
             task_version=state["task_version"],
             action_kind="send_reply",
-            proposal_version=1,
+            action_slot=identity["action_slot"],
+            proposal_version=identity["proposal_version"],
             payload_digest=digest,
             run_id=state.get("run_id", tracer.run_id),
             quota_limit=policy.max_sends_per_hour,
@@ -485,11 +653,35 @@ def build_graph(rt: Runtime):
             "node.reserve_action",
             task_id=state["task_id"],
             action_key=key,
+            action_slot=identity["action_slot"],
+            proposal_version=identity["proposal_version"],
             outcome=outcome,
             existing_state=existing.state if existing else None,
             sends_in_window=store.sends_in_window(policy.account_id),
         )
+        if outcome == "payload_mismatch":
+            store.add_review_item(
+                policy.account_id,
+                reason="payload_mismatch_for_reserved_action",
+                details={
+                    "action_key": key,
+                    "existing_state": existing.state if existing else None,
+                    "new_digest": digest,
+                },
+                thread_id=state["thread_id"],
+                task_id=state["task_id"],
+            )
+            return {
+                "action_key": key,
+                "terminal": True,
+                "status": "BLOCKED",
+                "decision_reason": (
+                    "the same action identity was already reserved with different content;"
+                    " refusing to send a diverging payload, escalated for owner review"
+                ),
+            }
         if outcome == "quota_exceeded":
+
             return {
                 "action_key": key,
                 "terminal": True,
@@ -666,8 +858,17 @@ def build_graph(rt: Runtime):
             )
             if status in ("COMPLETED", "BLOCKED", "OUTCOME_UNKNOWN", "CANCELLED"):
                 store.mark_message_processed(
-                    policy.account_id, task_id, state.get("latest_message_id", "")
+                    policy.account_id,
+                    task_id,
+                    state.get("latest_message_id", ""),
+                    outcome_status=status,
                 )
+        # The trigger is only marked COMPLETED here, at the very end: a crash
+        # anywhere earlier leaves it in phase RECEIVED for the recovery sweep.
+        event_id = (state.get("event") or {}).get("event_id")
+        if event_id:
+            store.complete_event(policy.account_id, event_id, task_id, status)
+
         tracer.emit(
             "node.update_task",
             task_id=task_id,
@@ -732,8 +933,23 @@ def build_graph(rt: Runtime):
     def after_propose(state: AgentState) -> Literal["validate_proposal", "finish"]:
         return "finish" if state.get("terminal") else "validate_proposal"
 
-    def after_validate(state: AgentState) -> Literal["enforce_policy", "handle_no_reply"]:
-        return "handle_no_reply" if state.get("validation_errors") else "enforce_policy"
+    def after_validate(
+        state: AgentState,
+    ) -> Literal["enforce_policy", "revise_proposal", "hold_for_review"]:
+        errors = state.get("validation_errors") or []
+        verdict = state.get("reviewer_verdict")  # type: ignore[typeddict-item]
+        rounds = int(state.get("revision_round") or 0)  # type: ignore[typeddict-item]
+        if not errors and verdict == "pass":
+            return "enforce_policy"
+        # One bounded repair attempt; after that a human decides. A failing
+        # review never falls through to a send.
+        if rounds == 0 and (verdict == "revise" or errors):
+            return "revise_proposal"
+        return "hold_for_review"
+
+    def after_revise(state: AgentState) -> Literal["validate_proposal", "finish"]:
+        return "finish" if state.get("terminal") else "validate_proposal"
+
 
     def after_policy(state: AgentState) -> Literal["reserve_action", "blocked"]:
         decision = state.get("policy_decision") or {}
@@ -760,7 +976,10 @@ def build_graph(rt: Runtime):
     g.add_node("gather_evidence", gather_evidence)
     g.add_node("propose_action", propose_action)
     g.add_node("validate_proposal", validate_proposal)
+    g.add_node("revise_proposal", revise_proposal)
+    g.add_node("hold_for_review", hold_for_review)
     g.add_node("enforce_policy", enforce_policy)
+
     g.add_node("reserve_action", reserve_action)
     g.add_node("execute_action", execute_action)
     g.add_node("reconcile_result", reconcile_result)
@@ -797,8 +1016,19 @@ def build_graph(rt: Runtime):
     g.add_conditional_edges(
         "validate_proposal",
         after_validate,
-        {"enforce_policy": "enforce_policy", "handle_no_reply": "handle_no_reply"},
+        {
+            "enforce_policy": "enforce_policy",
+            "revise_proposal": "revise_proposal",
+            "hold_for_review": "hold_for_review",
+        },
     )
+    g.add_conditional_edges(
+        "revise_proposal",
+        after_revise,
+        {"validate_proposal": "validate_proposal", "finish": "update_task"},
+    )
+    g.add_edge("hold_for_review", "update_task")
+
     g.add_conditional_edges(
         "enforce_policy", after_policy, {"reserve_action": "reserve_action", "blocked": "blocked"}
     )

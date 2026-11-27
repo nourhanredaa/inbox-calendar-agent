@@ -71,10 +71,21 @@ class StopController:
         self.stop_file.write_text(reason, encoding="utf-8")
         self._fire(reason)
 
-    def clear(self) -> None:
-        """Remove the STOP file. Does NOT resume writes automatically."""
+    def clear(self, resume: bool = False) -> None:
+        """Remove the STOP file.
+
+        By default the in-memory signal stays engaged: deleting the file is not
+        an instruction to resume work that was already cancelled. An operator
+        who explicitly wants the process to accept new work again passes
+        `resume=True`, which only affects *future* runs — nothing cancelled is
+        ever re-dispatched.
+        """
         if self.stop_file.exists():
             self.stop_file.unlink()
+        if resume:
+            self.token = CancellationToken()
+
+
 
     def start(self) -> "StopController":
         if self._thread is not None:

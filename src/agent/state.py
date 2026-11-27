@@ -75,6 +75,11 @@ class ReviewVerdict(BaseModel):
     verdict: Literal["pass", "revise", "abstain"]
     reasons: list[str] = Field(default_factory=list, max_length=6)
 
+    @property
+    def issues(self) -> list[str]:
+        return self.reasons
+
+
 
 # ---------------------------------------------------------------------------
 # Internal structures
@@ -150,7 +155,11 @@ class AgentState(TypedDict, total=False):
     proposed_action: ProposedAction
     action_key: str | None
     validation_errors: list[str]
+    reviewer_verdict: str | None
+    review_notes: list[str]
+    revision_round: int
     policy_decision: dict[str, Any]
+
     execution_result: dict[str, Any]
     verified_result_refs: list[str]
 

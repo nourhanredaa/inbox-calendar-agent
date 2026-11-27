@@ -47,19 +47,28 @@ CREATE TABLE IF NOT EXISTS tasks (
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_thread ON tasks(account_id, thread_id, status);
 
+-- Receipt of a trigger is recorded separately from its completion, so a crash
+-- between the two is visible to the recovery sweep instead of looking "done".
 CREATE TABLE IF NOT EXISTS processed_events (
     account_id TEXT NOT NULL,
     event_id TEXT NOT NULL,
     task_id TEXT,
     message_id TEXT,
+    thread_id TEXT,
+    phase TEXT NOT NULL DEFAULT 'RECEIVED',   -- RECEIVED | COMPLETED | ABANDONED
+    run_id TEXT,
+    outcome_status TEXT,
     first_seen_at TEXT NOT NULL,
+    completed_at TEXT,
     PRIMARY KEY (account_id, event_id)
 );
+CREATE INDEX IF NOT EXISTS idx_events_phase ON processed_events(phase);
 
 CREATE TABLE IF NOT EXISTS processed_messages (
     account_id TEXT NOT NULL,
     task_id TEXT NOT NULL,
     message_id TEXT NOT NULL,
+    outcome_status TEXT,
     processed_at TEXT NOT NULL,
     PRIMARY KEY (account_id, task_id, message_id)
 );
@@ -70,6 +79,7 @@ CREATE TABLE IF NOT EXISTS action_ledger (
     task_id TEXT NOT NULL,
     task_version INTEGER NOT NULL,
     action_kind TEXT NOT NULL,
+    action_slot TEXT NOT NULL DEFAULT 'primary',
     proposal_version INTEGER NOT NULL,
     state TEXT NOT NULL,
     payload_digest TEXT,
@@ -81,6 +91,21 @@ CREATE TABLE IF NOT EXISTS action_ledger (
     run_id TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_ledger_state ON action_ledger(state);
+
+-- Stable identity of an action within a task: a slot is minted once per logical
+-- action (reply to message X, reschedule Y) and reused across runs/restarts, so
+-- the ledger key never depends on a hard-coded version number.
+CREATE TABLE IF NOT EXISTS action_identities (
+    account_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    action_kind TEXT NOT NULL,
+    intent_key TEXT NOT NULL,       -- e.g. the message being answered
+    action_slot TEXT NOT NULL,
+    proposal_version INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (account_id, task_id, action_kind, intent_key)
+);
+
 
 CREATE TABLE IF NOT EXISTS send_quota (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -163,21 +188,73 @@ class Store:
     # ------------------------------------------------------------------
     # Event deduplication
     # ------------------------------------------------------------------
-    def claim_event(self, account_id: str, event_id: str, message_id: str | None) -> bool:
-        """Return True if this is the first time we see the event."""
+    def claim_event(
+        self,
+        account_id: str,
+        event_id: str,
+        message_id: str | None,
+        thread_id: str | None = None,
+        run_id: str | None = None,
+    ) -> tuple[bool, dict[str, Any] | None]:
+        """Record receipt of a trigger.
+
+        Returns (is_first_time, existing_row). Receipt only: the event stays in
+        phase RECEIVED until `complete_event` is called, so a crash in between is
+        detectable by the recovery sweep.
+        """
         with self.tx() as conn:
             row = conn.execute(
-                "SELECT 1 FROM processed_events WHERE account_id=? AND event_id=?",
+                "SELECT * FROM processed_events WHERE account_id=? AND event_id=?",
                 (account_id, event_id),
             ).fetchone()
             if row:
-                return False
+                return False, dict(row)
             conn.execute(
-                "INSERT INTO processed_events(account_id, event_id, message_id, first_seen_at)"
-                " VALUES (?,?,?,?)",
-                (account_id, event_id, message_id, iso(now_utc())),
+                "INSERT INTO processed_events(account_id, event_id, message_id, thread_id,"
+                " phase, run_id, first_seen_at) VALUES (?,?,?,?,?,?,?)",
+                (
+                    account_id,
+                    event_id,
+                    message_id,
+                    thread_id,
+                    "RECEIVED",
+                    run_id,
+                    iso(now_utc()),
+                ),
             )
-            return True
+            return True, None
+
+    def complete_event(
+        self,
+        account_id: str,
+        event_id: str,
+        task_id: str | None,
+        outcome_status: str | None,
+        phase: str = "COMPLETED",
+    ) -> None:
+        with self.tx() as conn:
+            conn.execute(
+                "UPDATE processed_events SET phase=?, task_id=COALESCE(?, task_id),"
+                " outcome_status=?, completed_at=? WHERE account_id=? AND event_id=?",
+                (phase, task_id, outcome_status, iso(now_utc()), account_id, event_id),
+            )
+
+    def unfinished_events(self, account_id: str | None = None) -> list[dict[str, Any]]:
+        """Triggers received but never completed (process died mid-run)."""
+        with self._lock:
+            if account_id:
+                rows = self._conn.execute(
+                    "SELECT * FROM processed_events WHERE phase='RECEIVED' AND account_id=?"
+                    " ORDER BY first_seen_at",
+                    (account_id,),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM processed_events WHERE phase='RECEIVED'"
+                    " ORDER BY first_seen_at"
+                ).fetchall()
+        return [dict(r) for r in rows]
+
 
     def message_already_processed(self, account_id: str, task_id: str, message_id: str) -> bool:
         with self._lock:
@@ -188,11 +265,16 @@ class Store:
         return row is not None
 
     def find_message_task(self, account_id: str, message_id: str) -> dict[str, Any] | None:
-        """Return the task that already handled this message, if any."""
+        """Return the task that already handled this message, with its outcome.
+
+        The recorded outcome is returned verbatim; a redelivery must never
+        upgrade a BLOCKED/CANCELLED/OUTCOME_UNKNOWN task into COMPLETED.
+        """
         with self._lock:
             row = self._conn.execute(
-                "SELECT p.task_id AS task_id, t.task_version AS task_version,"
-                " t.state_json AS state_json"
+                "SELECT p.task_id AS task_id, p.outcome_status AS outcome_status,"
+                " t.task_version AS task_version, t.status AS task_status,"
+                " t.decision_reason AS decision_reason, t.state_json AS state_json"
                 " FROM processed_messages p LEFT JOIN tasks t ON t.task_id = p.task_id"
                 " WHERE p.account_id=? AND p.message_id=?",
                 (account_id, message_id),
@@ -200,26 +282,39 @@ class Store:
         if not row:
             return None
         refs: list[str] = []
+        action_key = None
         if row["state_json"]:
             try:
-                refs = json.loads(row["state_json"]).get("verified_result_refs") or []
+                blob = json.loads(row["state_json"])
+                refs = blob.get("verified_result_refs") or []
+                action_key = blob.get("action_key")
             except (ValueError, AttributeError):
                 refs = []
         return {
             "task_id": row["task_id"],
             "task_version": row["task_version"] or 1,
+            "status": row["outcome_status"] or row["task_status"] or "COMPLETED",
+            "decision_reason": row["decision_reason"] or "",
+            "action_key": action_key,
             "verified_result_refs": refs,
         }
 
-
-    def mark_message_processed(self, account_id: str, task_id: str, message_id: str) -> None:
-
+    def mark_message_processed(
+        self,
+        account_id: str,
+        task_id: str,
+        message_id: str,
+        outcome_status: str | None = None,
+    ) -> None:
         with self.tx() as conn:
             conn.execute(
-                "INSERT OR IGNORE INTO processed_messages(account_id, task_id, message_id, processed_at)"
-                " VALUES (?,?,?,?)",
-                (account_id, task_id, message_id, iso(now_utc())),
+                "INSERT INTO processed_messages(account_id, task_id, message_id,"
+                " outcome_status, processed_at) VALUES (?,?,?,?,?)"
+                " ON CONFLICT(account_id, task_id, message_id) DO UPDATE SET"
+                " outcome_status=excluded.outcome_status, processed_at=excluded.processed_at",
+                (account_id, task_id, message_id, outcome_status, iso(now_utc())),
             )
+
 
     # ------------------------------------------------------------------
     # Tasks
@@ -301,9 +396,60 @@ class Store:
     # ------------------------------------------------------------------
     @staticmethod
     def action_key(
-        account_id: str, task_id: str, action_kind: str, proposal_version: int
+        account_id: str,
+        task_id: str,
+        action_kind: str,
+        proposal_version: int,
+        action_slot: str = "primary",
     ) -> str:
-        return f"{account_id}|{task_id}|{action_kind}|v{proposal_version}"
+        return f"{account_id}|{task_id}|{action_kind}|{action_slot}|v{proposal_version}"
+
+    def action_identity(
+        self, account_id: str, task_id: str, action_kind: str, intent_key: str
+    ) -> dict[str, Any]:
+        """Mint (or fetch) the durable slot for one logical action of a task.
+
+        Two different actions inside the same task (e.g. a reply and a
+        cancellation) get different slots and therefore different ledger keys.
+        The same logical action across restarts resolves to the same slot.
+        """
+        with self.tx() as conn:
+            row = conn.execute(
+                "SELECT action_slot, proposal_version FROM action_identities"
+                " WHERE account_id=? AND task_id=? AND action_kind=? AND intent_key=?",
+                (account_id, task_id, action_kind, intent_key),
+            ).fetchone()
+            if row:
+                return {
+                    "action_slot": row["action_slot"],
+                    "proposal_version": int(row["proposal_version"]),
+                    "created": False,
+                }
+            slot = f"{action_kind}-{uuid.uuid4().hex[:8]}"
+            conn.execute(
+                "INSERT INTO action_identities(account_id, task_id, action_kind, intent_key,"
+                " action_slot, proposal_version, created_at) VALUES (?,?,?,?,?,?,?)",
+                (account_id, task_id, action_kind, intent_key, slot, 1, iso(now_utc())),
+            )
+            return {"action_slot": slot, "proposal_version": 1, "created": True}
+
+    def bump_proposal_version(
+        self, account_id: str, task_id: str, action_kind: str, intent_key: str
+    ) -> int:
+        """Only an explicit, human-visible revision may create a new attempt."""
+        with self.tx() as conn:
+            conn.execute(
+                "UPDATE action_identities SET proposal_version = proposal_version + 1"
+                " WHERE account_id=? AND task_id=? AND action_kind=? AND intent_key=?",
+                (account_id, task_id, action_kind, intent_key),
+            )
+            row = conn.execute(
+                "SELECT proposal_version FROM action_identities"
+                " WHERE account_id=? AND task_id=? AND action_kind=? AND intent_key=?",
+                (account_id, task_id, action_kind, intent_key),
+            ).fetchone()
+        return int(row["proposal_version"]) if row else 1
+
 
     def get_action(self, action_key: str) -> LedgerEntry | None:
         with self._lock:
@@ -335,16 +481,23 @@ class Store:
         proposal_version: int,
         payload_digest: str,
         run_id: str,
+        action_slot: str = "primary",
         depends_on: str | None = None,
         quota_limit: int | None = None,
         quota_window_minutes: int = 60,
     ) -> tuple[str, LedgerEntry | None, str]:
         """Atomically create the ledger row and (for sends) reserve quota.
 
-        Returns (action_key, existing_entry_or_None, outcome) where outcome is one
-        of: "reserved", "duplicate", "quota_exceeded".
+        Returns (action_key, existing_entry_or_None, outcome) where outcome is
+        one of: "reserved", "duplicate", "payload_mismatch", "quota_exceeded".
+
+        "payload_mismatch" means the same action identity was already reserved
+        with *different* content. That is never silently re-sent: it means the
+        proposal changed without an explicit revision and needs a human.
         """
-        key = self.action_key(account_id, task_id, action_kind, proposal_version)
+        key = self.action_key(
+            account_id, task_id, action_kind, proposal_version, action_slot
+        )
         ts = iso(now_utc())
         with self.tx() as conn:
             row = conn.execute(
@@ -363,7 +516,11 @@ class Store:
                     created_at=row["created_at"],
                     updated_at=row["updated_at"],
                 )
+                stored_digest = row["payload_digest"]
+                if stored_digest and stored_digest != payload_digest:
+                    return key, entry, "payload_mismatch"
                 return key, entry, "duplicate"
+
 
             if quota_limit is not None:
                 window_start = iso(now_utc() - timedelta(minutes=quota_window_minutes))
@@ -381,14 +538,15 @@ class Store:
 
             conn.execute(
                 "INSERT INTO action_ledger(action_key, account_id, task_id, task_version,"
-                " action_kind, proposal_version, state, payload_digest, depends_on,"
-                " created_at, updated_at, run_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                " action_kind, action_slot, proposal_version, state, payload_digest, depends_on,"
+                " created_at, updated_at, run_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     key,
                     account_id,
                     task_id,
                     task_version,
                     action_kind,
+                    action_slot,
                     proposal_version,
                     LedgerState.PREPARED,
                     payload_digest,
@@ -398,6 +556,7 @@ class Store:
                     run_id,
                 ),
             )
+
         return key, None, "reserved"
 
     def set_action_state(

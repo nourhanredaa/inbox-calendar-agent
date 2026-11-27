@@ -17,6 +17,8 @@ from sandbox.service import SandboxService  # noqa: E402
 from .config import RuntimeConfig, load_config  # noqa: E402
 from .graph import Runtime, build_graph  # noqa: E402
 from .llm import StructuredModel  # noqa: E402
+from .recovery import RecoveryReport, recover  # noqa: E402
+
 from .stop import StopController  # noqa: E402
 from .store import Store  # noqa: E402
 from .tools import ApprovedKnowledge, SandboxAdapters  # noqa: E402
@@ -54,7 +56,14 @@ class App:
         return self.graph.invoke({"event": event}, config=config)
 
 
+    def recover(self) -> RecoveryReport:
+        """Reconcile leftovers from interrupted runs. Never re-sends blindly."""
+        return recover(
+            self.store, self.adapters, self.config.policy.account_id, self.tracer
+        )
+
     def status(self, state: dict[str, Any], node: str = "update_task") -> str:
+
         pending = [
             e.action_key for e in self.store.pending_actions()
         ]

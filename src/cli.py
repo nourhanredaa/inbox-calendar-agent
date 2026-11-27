@@ -140,7 +140,21 @@ def cmd_demo_kill(args: argparse.Namespace) -> int:
     print(app.status(final))
     outbound = app.sandbox.outbound_messages(policy.account_id, thread_id)
     print(f"\noutbound messages in sandbox for this thread: {len(outbound)} (expected 0)")
-    app.stop.clear()
+    # Demo hygiene only: remove the file and re-arm the in-memory signal so the
+    # next demo command starts clean. Nothing cancelled is ever re-dispatched.
+    app.stop.clear(resume=True)
+    app.close()
+
+    return 0
+
+
+def cmd_recover(_args: argparse.Namespace) -> int:
+    """Reconcile leftovers from interrupted runs (no blind resends)."""
+    app = build_app(echo_traces=True, watch_stop_file=False)
+    report = app.recover()
+    print(json.dumps(report.as_dict(), indent=2))
+    if report.is_empty:
+        print("nothing to recover")
     app.close()
     return 0
 
@@ -148,6 +162,7 @@ def cmd_demo_kill(args: argparse.Namespace) -> int:
 def cmd_kill(args: argparse.Namespace) -> int:
 
     cfg = load_config()
+
     cfg.stop_file.parent.mkdir(parents=True, exist_ok=True)
     cfg.stop_file.write_text(args.reason, encoding="utf-8")
     print(f"STOP file written: {cfg.stop_file} ({args.reason})")
@@ -219,9 +234,13 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--after", type=float, default=0.5, help="kill after N seconds")
     p.set_defaults(func=cmd_demo_kill)
 
+    p = sub.add_parser("recover", help="reconcile leftovers from interrupted runs")
+    p.set_defaults(func=cmd_recover)
+
     p = sub.add_parser("kill", help="engage the kill switch")
 
     p.add_argument("--reason", default="operator kill command")
+
     p.set_defaults(func=cmd_kill)
 
     p = sub.add_parser("resume", help="remove the STOP file (no automatic resume of writes)")

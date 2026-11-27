@@ -28,6 +28,7 @@ cp .env.example .env     # then put your OPENAI_API_KEY inside
 .venv/bin/python -m src.cli demo-routine  # routine reply -> exactly 1 send
 .venv/bin/python -m src.cli demo-replay   # same message, new trigger -> 0 extra sends
 .venv/bin/python -m src.cli demo-kill     # kill switch during dispatch -> 0 sends
+.venv/bin/python -m src.cli recover       # reconcile leftovers from interrupted runs
 .venv/bin/python -m src.cli status        # tasks, ledger, review items, mailbox
 .venv/bin/python -m src.cli resume        # remove STOP file (does NOT resume writes)
 ```
@@ -45,10 +46,10 @@ cp .env.example .env     # then put your OPENAI_API_KEY inside
 ```
 inbound event
    │
-ingest_event      envelope validation, event dedup, stop check
+ingest_event      envelope validation, trigger claim (phase RECEIVED), stop check
    │
 load_task         find/create task, reject ambiguous threads,
-   │               short-circuit messages already handled
+   │               short-circuit messages already handled (outcome preserved)
 understand_request    (LLM, structured output) triage + intent
    │
    ├── not needs_reply / unsupported ─► handle_no_reply ─► review item, no write
@@ -58,16 +59,17 @@ gather_evidence   approved facts only (config/approved_facts.json)
 propose_action    (LLM) draft reply + evidence refs, never executes
    │
 validate_proposal deterministic checks + (LLM) reviewer pass/revise/abstain
-   │
+   │               verdict=revise → exactly one bounded repair, then re-review
 enforce_policy    deterministic gate: recipient allowlist, disclosure, no links,
    │               grounded evidence, task-version freshness, quota
-reserve_action    ledger row + quota reservation (atomic, SQLite IMMEDIATE tx)
-   │
+reserve_action    durable action identity + ledger row + quota reservation
+   │               (atomic, SQLite IMMEDIATE tx)
 execute_action    sandbox send; cancellable; no retry inside the node
    │
 reconcile_result  success / definitive failure / unknown → provider lookup
    │
-update_task       persist status, mark message processed, emit trace
+update_task       persist status, mark message processed, close the trigger,
+                  emit trace
 ```
 
 ### Why both a checkpointer and a ledger?
@@ -76,22 +78,48 @@ The LangGraph `SqliteSaver` checkpoints *graph* state. It cannot prevent a
 **duplicate external effect**: a crash after the provider accepted a send leaves
 no checkpoint but a real email. Duplicate protection therefore lives in a
 separate durable `action_ledger` keyed by
-`account_id|task_id|action_kind|proposal_version`, with states
+`account_id|task_id|action_kind|action_slot|proposal_version`, with states
 `PREPARED → IN_FLIGHT → SUCCEEDED | FAILED | UNKNOWN | CANCELLED_BEFORE_DISPATCH`.
 Each run uses its own checkpoint thread so stale graph state can never leak into
 a new decision; all cross-run guarantees come from the store.
 
+**Action identity** is durable and minted once per logical action
+(`action_identities` table, keyed by task + action kind + intent key such as
+`reply_to:<message_id>`). Two different actions inside one task get different
+slots instead of colliding; the same logical action across restarts resolves to
+the same ledger key. If the same identity is re-reserved with a *different*
+payload digest, the reservation fails with `payload_mismatch`: the agent refuses
+to send diverging content under an identity that was already committed, and
+escalates to a review item.
+
 ### Three layers of duplicate protection
 
-1. **processed_events** — the same `event_id` twice is dropped immediately.
+1. **processed_events** — a trigger is claimed in phase `RECEIVED` at ingest and
+   only moved to `COMPLETED` at the very end. A duplicate trigger whose previous
+   run never finished reports `OUTCOME_UNKNOWN`, never success.
 2. **processed_messages** — the same `message_id` under a *new* trigger id is
-   recognised at `load_task` and returns the already-verified result.
+   recognised at `load_task`, and the **recorded outcome is preserved verbatim**:
+   a redelivery can never upgrade `BLOCKED` / `CANCELLED` / `OUTCOME_UNKNOWN`
+   into `COMPLETED`.
 3. **action_ledger** — even if both markers are lost (crash/restore), the ledger
    row for the identical proposal returns `SUCCEEDED` with the provider id, and
    the graph reports "not sending again".
 
 `UNKNOWN` outcomes are never auto-retried: the agent queries the provider for the
 action key and only then concludes; otherwise it stops with `OUTCOME_UNKNOWN`.
+
+### Recovery sweep
+
+`python -m src.cli recover` (also run by `App.recover()`) reconciles leftovers
+from an interrupted process. It never re-sends blindly:
+
+* ledger row whose effect the **provider confirms** → closed as `SUCCEEDED`;
+* `PREPARED` (reserved, provably never dispatched) → `CANCELLED_BEFORE_DISPATCH`
+  and the quota slot is released;
+* `IN_FLIGHT` / `UNKNOWN` with no provider evidence → `UNKNOWN`, task becomes
+  `OUTCOME_UNKNOWN`, and a human review item is created;
+* trigger still in phase `RECEIVED` → closed as `ABANDONED` with an
+  `interrupted_run` review item.
 
 ### Safety rules (deterministic, outside the model)
 
@@ -101,12 +129,16 @@ action key and only then concludes; otherwise it stops with `OUTCOME_UNKNOWN`.
 * disclosure line required; URLs/attachments/CC/BCC rejected
 * hourly send quota reserved atomically with the ledger row
 * prompt-injection markers are logged, never obeyed; untrusted text is framed as data
+* a reviewer failure (exception, or persistent `revise`) blocks the send — it
+  never falls through to dispatch
 
 ### Kill switch
 
 `STOP` file + in-process cancellation token. Checked at ingest, before dispatch
 and inside the sandbox during a slow call. Removing the STOP file does **not**
-resume pending writes — a human must restart them.
+re-arm the process: `StopController.clear()` deletes the file but keeps the
+in-memory signal engaged, and nothing cancelled is ever re-dispatched. An
+operator who explicitly wants to accept new work calls `clear(resume=True)`.
 
 ### Traces
 
@@ -115,16 +147,25 @@ policy/prompt/model versions, decision reason, token usage, and redacted secrets
 
 ---
 
-## Verified runs (gpt-4o-mini)
+## Verified runs (gpt-4o-mini, 2026-11-27)
 
 | scenario | result |
 |---|---|
-| `demo-routine` | `COMPLETED`, **1** outbound, ledger `SUCCEEDED` |
-| `demo-replay` | `guardrail.message_already_processed`, **0** extra sends, 0 model calls |
+| `demo-routine` | `COMPLETED`, **1** outbound, ledger `SUCCEEDED` (`out-e75c2d155a`), 3 model calls / 2303 in + 365 out tokens |
+| `demo-replay` | `guardrail.message_already_processed`, **0** extra sends, **0** model calls |
 | `demo-kill` | `CANCELLED`, **0** outbound, ledger `CANCELLED_BEFORE_DISPATCH` |
-| `pytest` | 39 passed |
+| `recover` | empty sweep after clean runs (nothing left pending) |
+| `pytest tests -q` | **58 passed** |
 
-## Not in Milestone 1
+Test categories: deterministic policy unit tests, store/ledger tests, stateful
+sandbox integration tests, and durability regression tests
+(`tests/test_recovery_regression.py`). All graph tests use a deterministic fake
+model — they exercise the machinery, not model robustness; the real-model
+evidence is the CLI runs above.
 
-Scheduling/calendar writes, follow-up timers, multi-step plans with
-dependencies, human-in-the-loop approval UI.
+## Known gaps / next step
+
+* Scheduling, calendar writes, follow-up timers and dependent confirmation
+  actions are Milestone 2.
+* No Trap Pack run yet; no live Gmail/Calendar adapters.
+* Cost estimates are only printed when pricing is configured — never fabricated.

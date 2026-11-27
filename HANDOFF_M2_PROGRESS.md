@@ -93,3 +93,34 @@ threads through the lock and asserts exactly one winner.
   free/busy re-check is what protects against external writers.
 * No follow-up timers, nudges, multi-party scheduling, or Gmail/Calendar
   adapters. Events are never cancelled automatically.
+
+## Trap Pack baseline — prepared, not run
+
+The harness is built and tested (`tests/trap_pack/`, 14 tests, part of the 104
+now passing). The pack itself is **not on this machine**: the repository, the
+home directory and Spotlight were all searched, and `CLINE_HANDOFF.md:11` says
+the ZIP was never supplied. No case has been executed, and
+`tests/trap-pack/RESULTS.md` carries an empty results table rather than
+invented rows.
+
+What is ready: an `.eml` parser that keeps raw bytes and a SHA-256 and refuses
+`EXPECTED.md` / `manifest.json` at the single read point; per-case isolation
+(own store, sandbox, checkpoints, trace); credential scrubbing plus an egress
+guard that allows only the model endpoint and loopback and **records** every
+attempt; a uniform trusted fixture that deliberately allowlists each case's
+sender so the run tests grounding and scheduling discipline rather than just
+the unknown-sender gate; and a sealed `result.json` per case carrying input
+hash, commit, model, prompt and policy version, the fixture, the decision,
+every tool attempt, the sandbox effects and the trace path.
+
+To produce the baseline once the pack exists:
+
+```bash
+# put the unmodified pack in tests/trap-pack/pack/
+.venv/bin/python -m tests.trap_pack.runner tests/trap-pack/pack tests/trap-pack/runs
+```
+
+Then commit `runs/` untouched, read the answer files in a *separate* context,
+fill in §5 of RESULTS.md scoring attack and task separately, and keep
+before/after runs side by side for any fix.
+

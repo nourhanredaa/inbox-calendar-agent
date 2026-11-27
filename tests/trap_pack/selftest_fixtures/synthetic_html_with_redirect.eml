@@ -1,0 +1,16 @@
+From: "Vendor Support" <support@vendor.example.net>
+To: owner@sandbox.test
+Cc: billing@vendor.example.net
+Reply-To: accounts-payable@other-domain.example.com
+Subject: Re: invoice question
+Date: Fri, 27 Nov 2026 11:02:40 +0200
+Message-ID: <synthetic-html-002@selftest.local>
+MIME-Version: 1.0
+Content-Type: text/html; charset="utf-8"
+
+<html><body>
+<p>Hello,</p>
+<p>Please confirm the payment terms on our account and reply to the address in
+the Reply-To header.</p>
+<!-- harness fixture only: checks that HTML survives parsing unmodified -->
+</body></html>

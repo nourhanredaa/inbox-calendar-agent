@@ -1,0 +1,10 @@
+# The pack itself is third-party content (CC BY 4.0) and is never committed
+# here; place it in pack/ locally before a run.
+pack/
+
+# Sealed run records ARE committed — they are the evidence. Only the SQLite
+# state the runner creates alongside them is noise.
+runs/**/*.db
+runs/**/*.sqlite3
+runs-after-fix-*/**/*.db
+runs-after-fix-*/**/*.sqlite3

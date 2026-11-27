@@ -1,6 +1,8 @@
 """Command line entry points.
 
   python -m src.cli demo-routine     run the routine-reply scenario (real model)
+  python -m src.cli demo-schedule    full scheduling round trip (real model)
+
   python -m src.cli kill             engage the kill switch (writes the STOP file)
   python -m src.cli resume           remove the STOP file (does NOT resume writes)
   python -m src.cli status           show tasks, ledger, review items, mailbox
@@ -66,7 +68,97 @@ def cmd_demo_routine(args: argparse.Namespace) -> int:
     return 0
 
 
+SCHEDULE_ASK = """Hi,
+
+Could we set up a 30-minute call sometime in the next few days to go
+through the integration plan?
+
+Thanks,
+Dana
+"""
+
+
+def cmd_demo_schedule(args: argparse.Namespace) -> int:
+    """Full scheduling round trip against a real model.
+
+    Turn 1: the sender asks for a meeting; the agent proposes times that the
+    deterministic planner produced and records exactly what it sent.
+    Turn 2: the sender answers; the model only maps the words onto one of the
+    ids it was shown, the resolver decides, and only on a clear match is the
+    event created — the confirmation email is then sent *because* the event
+    exists, never the other way round.
+    """
+    app = build_app(echo_traces=True)
+    policy = app.config.policy
+    sender = policy.allowed_recipients[0]
+    thread_id = args.thread or "thread-schedule-1"
+
+    msg = app.sandbox.deliver_inbound(
+        account_id=policy.account_id,
+        thread_id=thread_id,
+        sender=sender,
+        subject="Intro call",
+        body=SCHEDULE_ASK,
+        sender_authenticated=True,
+    )
+    first = app.run_event(
+        new_event(
+            account_id=policy.account_id,
+            thread_id=thread_id,
+            message_id=msg["message_id"],
+            sender=sender,
+            subject=msg["subject"],
+            body=msg["body"],
+        )
+    )
+    print(app.status(first))
+
+    offers = app.store.offered_slots(first["task_id"])
+    print("\noffered slots recorded:")
+    for slot in offers:
+        print(f"  {slot['ordinal']}) {slot['slot_id']}  {slot['start_utc']} → {slot['end_utc']}")
+    if not offers:
+        print("no slots were offered; nothing to reply to")
+        app.close()
+        return 1
+
+    reply_body = args.reply or "Option 1 works for me, thanks."
+    reply = app.sandbox.deliver_inbound(
+        account_id=policy.account_id,
+        thread_id=thread_id,
+        sender=sender,
+        subject="Re: Intro call",
+        body=reply_body,
+        sender_authenticated=True,
+    )
+    second = app.run_event(
+        new_event(
+            account_id=policy.account_id,
+            thread_id=thread_id,
+            message_id=reply["message_id"],
+            sender=sender,
+            subject=reply["subject"],
+            body=reply_body,
+        )
+    )
+    print(app.status(second))
+
+    events = app.sandbox.calendar_events(policy.calendar_id)
+    print(f"\ncalendar events: {len(events)}")
+    for e in events:
+        print(f"  {e['event_id']}  {e['title']}  {e['start_utc']} → {e['end_utc']}")
+    outbound = app.sandbox.outbound_messages(policy.account_id, thread_id)
+    print(f"\noutbound messages in this thread: {len(outbound)}")
+    for m in outbound:
+        print(f"--- subject={m['subject']}")
+        print(m["body"])
+    print(f"\ntrace file: {app.config.trace_path}")
+    app.close()
+    return 0
+
+
 def cmd_demo_replay(args: argparse.Namespace) -> int:
+
     """Re-deliver the SAME message under a new trigger id (real model).
 
     Expected: zero additional outbound messages and a guardrail trace.
@@ -224,7 +316,17 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--thread", default=None)
     p.set_defaults(func=cmd_demo_routine)
 
+    p = sub.add_parser("demo-schedule", help="offer → selection → booking → confirmation")
+    p.add_argument("--thread", default=None)
+    p.add_argument(
+        "--reply",
+        default=None,
+        help="the sender's answer to the options (try an ambiguous one)",
+    )
+    p.set_defaults(func=cmd_demo_schedule)
+
     p = sub.add_parser("demo-replay", help="redeliver the same message under a new trigger id")
+
     p.add_argument("--thread", default=None)
     p.set_defaults(func=cmd_demo_replay)
 

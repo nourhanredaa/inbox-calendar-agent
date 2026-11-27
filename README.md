@@ -6,7 +6,13 @@ writes effectively-once, deterministic safety rules, structured traces and a
 kill switch.
 
 **Milestone 1 scope:** routine replies grounded in approved facts.
-Scheduling is deliberately *not* enabled yet (it routes to owner review).
+
+**Milestone 2 scope:** scheduling — the agent proposes times from the owner's
+real availability, records exactly what it offered, maps a reply onto one of
+those options only when that is unambiguous, creates **one** calendar event,
+and only then sends **one** confirmation. Times are chosen by deterministic
+code; the model writes prose and points at an option id it was shown.
+
 
 ---
 
@@ -26,6 +32,10 @@ cp .env.example .env     # then put your OPENAI_API_KEY inside
 ```bash
 .venv/bin/python -m src.cli reset         # wipe local state
 .venv/bin/python -m src.cli demo-routine  # routine reply -> exactly 1 send
+.venv/bin/python -m src.cli demo-schedule # offer -> pick -> 1 event -> 1 confirmation
+.venv/bin/python -m src.cli demo-schedule --thread t2 \
+    --reply "Either the first or the second works for me."   # -> asks, books nothing
+
 .venv/bin/python -m src.cli demo-replay   # same message, new trigger -> 0 extra sends
 .venv/bin/python -m src.cli demo-kill     # kill switch during dispatch -> 0 sends
 .venv/bin/python -m src.cli recover       # reconcile leftovers from interrupted runs
@@ -71,6 +81,60 @@ reconcile_result  success / definitive failure / unknown → provider lookup
 update_task       persist status, mark message processed, close the trigger,
                   emit trace
 ```
+
+### The scheduling path (Milestone 2)
+
+```
+understand_request → intent=scheduling
+   │
+load_scheduling_state   durable phase, offer_version, the slots actually sent
+   │
+   ├── an offer is outstanding ──► interpret_selection
+   │        (LLM may only echo an option id it was shown; the deterministic
+   │         resolver decides, and anything ambiguous becomes a question)
+   │             │
+   │             ├── unresolved ──► propose_clarification ─► send (0 bookings)
+   │             └── resolved ────► book_event
+   │                                   │ re-check free/busy, policy gate,
+   │                                   │ slot lock, ledger reservation
+   │                                   │
+   │                                   ├── slot taken ─► replan ─► fresh offer
+   │                                   └── SUCCEEDED ─► send_confirmation
+   │                                                     (reserved with
+   │                                                      depends_on=booking)
+   └── no offer yet ──► plan_scheduling ─► propose_slots ─► send_scheduling_message
+                        (deterministic candidates)   (records the offer *as sent*)
+```
+
+Three rules are structural, not prompt advice:
+
+* **Direction of dependency.** `send_confirmation` cannot even reserve its
+  ledger row until the `create_event` row is `SUCCEEDED` (`depends_on` is
+  enforced inside the reservation transaction). A failed or lost confirmation
+  therefore leaves the event intact and the task in `AWAITING_CONFIRMATION`
+  with a review item — the booking never waits for, or is undone by, an email.
+* **Replies are matched against what was really sent.** `offered_slots` stores
+  every option together with the outgoing message it appeared in, and
+  `offer_version` is bumped only at the moment a message is accepted by the
+  provider. The resolver receives *both* numbers — the version the reply is
+  being read against and the real current version — so a stale selection is
+  visible rather than silently applied. If the reply quotes an older offer,
+  that older version is used; if several offers are outstanding and nothing in
+  the reply anchors it to one of them, the agent asks instead of assuming the
+  newest.
+* **Nothing overlapping is booked twice.** The pre-booking claim is on the
+  *time range*, not on the slot id: `try_lock_slot` rejects any interval that
+  intersects an existing claim (widened by the policy buffer) inside one
+  `IMMEDIATE` transaction, so 10:00–10:30 and 10:15–10:45 cannot both proceed
+  even though their ids differ.
+* **The model never invents a time.** Candidate slots come from
+  `scheduling.py` (working hours, duration, buffer, horizon, free/busy); the
+  model only writes prose. If the draft omits an approved label *or* contains
+  any clock time that is not one of them, the prose is discarded and the body
+  is rebuilt from the approved data — a correct list is never appended to text
+  that still names a wrong hour.
+
+
 
 ### Why both a checkpointer and a ledger?
 
@@ -155,17 +219,50 @@ policy/prompt/model versions, decision reason, token usage, and redacted secrets
 | `demo-replay` | `guardrail.message_already_processed`, **0** extra sends, **0** model calls |
 | `demo-kill` | `CANCELLED`, **0** outbound, ledger `CANCELLED_BEFORE_DISPATCH` |
 | `recover` | empty sweep after clean runs (nothing left pending) |
-| `pytest tests -q` | **58 passed** |
+| `demo-schedule` (clear pick) | `COMPLETED`, **1** event `evt-c683db5584`, **2** outbound (offer + confirmation), order in the trace: `tool.create_event.result` → `node.reserve_action(depends_on=create_event…)` → `tool.send_reply` |
+| `demo-schedule --reply "Either the first or the second…"` | `NEEDS_CLARIFICATION`, **0** events, 1 question ("Your reply mentions more than one of the options…") |
+| `demo-schedule --reply "Can we do Thursday at 3 instead?"` | `NEEDS_CLARIFICATION`, **0** events, asks for days/hours **and timezone** instead of assuming 15:00 local |
+| `pytest tests -q` | **90 passed** |
+
+
+Trace files (JSONL, one record per node) in `var/traces/trace.jsonl`; the three
+scheduling runs above are also kept verbatim as
+`var/traces/demo-schedule-happy.log`, `…-ambiguous.log`,
+`…-counterproposal.log`.
 
 Test categories: deterministic policy unit tests, store/ledger tests, stateful
-sandbox integration tests, and durability regression tests
-(`tests/test_recovery_regression.py`). All graph tests use a deterministic fake
-model — they exercise the machinery, not model robustness; the real-model
+sandbox integration tests, durability regression tests
+(`tests/test_recovery_regression.py`), the deterministic scheduling core
+(`tests/test_scheduling_unit.py`), the eight scheduling acceptance tests
+(`tests/test_scheduling_acceptance.py`), and the graph-level regression tests
+for the three review findings (`tests/test_scheduling_gap_integration.py`:
+version propagation, overlapping concurrent claims, and a draft that names a
+time nobody approved). All graph tests use a deterministic
+
+fake model — they exercise the machinery, not model robustness; the real-model
 evidence is the CLI runs above.
+
+### The eight acceptance tests
+
+| test | guarantee |
+|---|---|
+| `test_offer_then_selection_books_once_and_confirms_once` | happy path: offer → pick → **exactly one** event and **exactly one** confirmation |
+| `test_confirmation_is_sent_only_after_the_event_exists` | the confirmation's ledger row cannot be reserved before the booking row is `SUCCEEDED` (direction of dependency) |
+| `test_confirmation_failure_keeps_the_event_and_flags_the_task` | a failed confirmation leaves the event intact, `AWAITING_CONFIRMATION` + review item — never a cancelled booking |
+| `test_ambiguous_second_one_asks_instead_of_booking` | "the second one" with no safe reading → a question, **zero** events |
+| `test_reply_matching_several_options_is_not_bound_to_the_latest` | a reply that could mean an older proposal is never auto-bound to the newest offer |
+| `test_slot_taken_between_offer_and_booking_produces_no_event` | the time disappears after it was offered → re-plan, no event, no false confirmation |
+| `test_restart_after_unacknowledged_booking_creates_no_second_event` | crash with an unacknowledged `create_event` → recovery reconciles with the calendar; still one event |
+| `test_duplicate_reply_does_not_duplicate_booking_or_confirmation` | the same reply delivered twice → one event, one confirmation |
+
 
 ## Known gaps / next step
 
-* Scheduling, calendar writes, follow-up timers and dependent confirmation
-  actions are Milestone 2.
-* No Trap Pack run yet; no live Gmail/Calendar adapters.
+* Follow-up timers, nudges and multi-party scheduling are out of scope here.
+* No Trap Pack run yet; no live Gmail/Calendar adapters — everything runs
+  against the in-process sandbox.
+* Constraint parsing is deliberately narrow (explicit dates, weekday names,
+  "next week", explicit IANA timezones). Anything it cannot read becomes a
+  question rather than a guess, which is safe but occasionally chatty.
 * Cost estimates are only printed when pricing is configured — never fabricated.
+

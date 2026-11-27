@@ -13,7 +13,16 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from src.agent.app import build_app  # noqa: E402
 from src.agent.config import ModelConfig, PolicyConfig, RuntimeConfig  # noqa: E402
-from src.agent.state import ReplyDraft, ReviewVerdict, UnderstandResult  # noqa: E402
+from src.agent.state import (  # noqa: E402
+    ReplyDraft,
+    ReviewVerdict,
+    SchedulingDraft,
+    SlotSelection,
+    UnderstandResult,
+)
+
+DISCLOSURE = PolicyConfig().disclosure
+
 
 
 class FakeModel:
@@ -45,10 +54,70 @@ class FakeModel:
         return ModelCallResult(parsed=parsed, input_tokens=10, output_tokens=5, attempts=1)
 
 
-DISCLOSURE = PolicyConfig().disclosure
+class SchedulingFakeModel(FakeModel):
+    """Fake model for the scheduling path.
+
+    It writes prose and *reports* how it read the reply, but it never chooses a
+    time: the slot ids it may return are supplied by the test, exactly as the
+    real model would only ever echo an id it was shown.
+    """
+
+    def __init__(
+        self,
+        understand: UnderstandResult | None = None,
+        *,
+        selection: SlotSelection | None = None,
+        body: str | None = None,
+    ) -> None:
+        super().__init__(understand or scheduling_understand(), default_draft())
+        self.selection = selection
+        self.body = body
+
+    def call(self, schema, system: str, user: str, max_repairs: int = 1):  # noqa: ANN001
+        from src.agent.llm import ModelCallResult
+
+        self.calls.append(schema.__name__)
+        if schema is UnderstandResult:
+            parsed: Any = self.understand
+        elif schema is SlotSelection:
+            parsed = self.selection or SlotSelection(
+                ambiguous=True, reason="no selection configured"
+            )
+        elif schema is SchedulingDraft:
+            parsed = SchedulingDraft(
+                body=self.body
+                or ("Hello,\n\nHere is what I have.\n\n" + DISCLOSURE),
+                evidence=[
+                    {
+                        "claim": "times offered",
+                        "source_kind": "task_state",
+                        "source_id": "offered_slots",
+                    }
+                ],
+                decision_reason="unit-test scheduling draft",
+            )
+        elif schema is ReviewVerdict:
+            parsed = ReviewVerdict(verdict=self.verdict, reasons=["unit-test"])
+        elif schema is ReplyDraft:
+            parsed = self.draft
+        else:  # pragma: no cover
+            raise AssertionError(f"unexpected schema {schema}")
+        return ModelCallResult(parsed=parsed, input_tokens=10, output_tokens=5, attempts=1)
+
+
+def scheduling_understand(objective: str = "Schedule a 30-minute meeting") -> UnderstandResult:
+    return UnderstandResult(
+        triage="needs_reply",
+        intent="scheduling",
+        objective=objective,
+        topics=["meeting_defaults"],
+        referenced_message_ids=[],
+        decision_reason="the sender wants to arrange a meeting",
+    )
 
 
 def default_understand() -> UnderstandResult:
+
     return UnderstandResult(
         triage="needs_reply",
         intent="routine_question",

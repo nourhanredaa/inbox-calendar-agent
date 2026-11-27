@@ -15,7 +15,9 @@ class TaskStatus(str, Enum):
     READY = "READY"
     EXECUTING = "EXECUTING"
     OUTCOME_UNKNOWN = "OUTCOME_UNKNOWN"
+    AWAITING_CONFIRMATION = "AWAITING_CONFIRMATION"
     COMPLETED = "COMPLETED"
+
     BLOCKED = "BLOCKED"
     EXPIRED = "EXPIRED"
     CANCELLED = "CANCELLED"
@@ -78,6 +80,43 @@ class ReviewVerdict(BaseModel):
     @property
     def issues(self) -> list[str]:
         return self.reasons
+
+
+class SlotSelection(BaseModel):
+    """Output of interpret_selection.
+
+    The model's only job is to read the sender's words and point at one of the
+    option ids it was shown. It cannot invent a time: `slot_id` must be one of
+    the ids supplied in the prompt, otherwise the deterministic resolver
+    discards it. `ambiguous=True` is always a safe answer.
+    """
+
+    slot_id: str | None = Field(
+        default=None, description="Exactly one of the offered slot ids, or null."
+    )
+    ordinal: int | None = Field(
+        default=None, ge=1, le=10, description="1-based index of the chosen option."
+    )
+    ambiguous: bool = Field(
+        default=True,
+        description="True when the reply does not clearly identify exactly one option.",
+    )
+    refers_to_earlier_offer: bool = Field(
+        default=False,
+        description="True when the reply seems to refer to an older set of options.",
+    )
+    declines: bool = Field(default=False, description="True when the sender rejects all options.")
+    reason: str = Field(default="", max_length=400)
+
+
+class SchedulingDraft(BaseModel):
+    """Wording for a scheduling email. Times are injected deterministically."""
+
+    body: str = Field(max_length=2000)
+    evidence: list[EvidenceRef] = Field(default_factory=list, max_length=10)
+    needs_human_review: bool = False
+    decision_reason: str = Field(default="", max_length=600)
+
 
 
 
@@ -163,9 +202,27 @@ class AgentState(TypedDict, total=False):
     execution_result: dict[str, Any]
     verified_result_refs: list[str]
 
+    # ---- scheduling (Milestone 2) -------------------------------------
+    sched_phase: str | None
+    sched_timezone: str | None
+    sched_event_id: str | None
+    sched_constraints: dict[str, Any] | None
+    offer_version: int
+    offered_slots: list[dict[str, Any]]
+    scheduling_constraints: dict[str, Any]
+    candidate_slots: list[dict[str, Any]]
+    clarification: dict[str, Any]
+    scheduling_kind: str
+    selection_outcome: dict[str, Any]
+    booking_key: str | None
+    event_id: str | None
+    booked_slot: dict[str, Any]
+    replan: bool
+
     duplicate_event: bool
     stopped: bool
     terminal: bool
+
     repair_attempts: int
     usage: Annotated[dict[str, Any], _last]
     notes: list[str]

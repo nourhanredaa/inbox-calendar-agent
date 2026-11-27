@@ -41,9 +41,14 @@ CREATE TABLE IF NOT EXISTS calendar_events (
     start_utc TEXT NOT NULL,
     end_utc TEXT NOT NULL,
     created_at TEXT NOT NULL,
-    idempotency_key TEXT UNIQUE
+    idempotency_key TEXT UNIQUE,
+    description TEXT,
+    attendees TEXT,                   -- json list, informational only
+    status TEXT NOT NULL DEFAULT 'CONFIRMED',   -- CONFIRMED | CANCELLED
+    created_by_action TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_cal ON calendar_events(calendar_id, start_utc);
+
 
 CREATE TABLE IF NOT EXISTS network_attempts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -94,10 +99,37 @@ class SandboxService:
         self._conn.execute("PRAGMA journal_mode=WAL")
         with self._lock:
             self._conn.executescript(SCHEMA)
+            self._migrate()
             self._conn.commit()
         # fault injection knobs used by robustness tests
         self.fail_next_send: str | None = None  # None | "unknown" | "failure"
         self.send_delay_s: float = 0.0
+        # calendar fault knobs:
+        #   "unknown"        -> the row IS written, the caller gets OUTCOME_UNKNOWN
+        #                       (accepted but unacknowledged)
+        #   "unknown_nowrite"-> nothing is written, the caller gets OUTCOME_UNKNOWN
+        #   "failure"        -> definitive failure, nothing written
+        self.fail_next_event: str | None = None
+        self.event_delay_s: float = 0.0
+
+    def _migrate(self) -> None:
+        """Defensive column adds for sandbox databases created by Milestone 1."""
+        existing = {
+            r["name"]
+            for r in self._conn.execute("PRAGMA table_info(calendar_events)").fetchall()
+        }
+        additions = {
+            "description": "TEXT",
+            "attendees": "TEXT",
+            "status": "TEXT NOT NULL DEFAULT 'CONFIRMED'",
+            "created_by_action": "TEXT",
+        }
+        for column, decl in additions.items():
+            if column not in existing:
+                self._conn.execute(
+                    f"ALTER TABLE calendar_events ADD COLUMN {column} {decl}"
+                )
+
 
     def close(self) -> None:
         with self._lock:
@@ -263,7 +295,24 @@ class SandboxService:
         start_utc: str,
         end_utc: str,
         idempotency_key: str,
+        description: str | None = None,
+        attendees: list[str] | None = None,
     ) -> ToolResult:
+        """Create one event. Never sends mail: invitations are not implicit here.
+
+        The confirmation email is a separate, dependent action in the agent.
+        """
+        knob = self.fail_next_event
+        if knob == "failure":
+            self.fail_next_event = None
+            return ToolResult(
+                ToolOutcome.DEFINITIVE_FAILURE, error_category="provider_rejected"
+            )
+        if knob == "unknown_nowrite":
+            self.fail_next_event = None
+            # genuinely lost: the provider never created anything
+            return ToolResult(ToolOutcome.OUTCOME_UNKNOWN, error_category="timeout")
+
         with self._lock:
             existing = self._conn.execute(
                 "SELECT event_id FROM calendar_events WHERE idempotency_key=?",
@@ -277,20 +326,40 @@ class SandboxService:
                 )
             conflict = self._conn.execute(
                 "SELECT event_id FROM calendar_events WHERE calendar_id=? AND end_utc > ?"
-                " AND start_utc < ?",
+                " AND start_utc < ? AND status='CONFIRMED'",
                 (calendar_id, start_utc, end_utc),
             ).fetchone()
             if conflict:
+                if knob == "unknown":
+                    self.fail_next_event = None
                 return ToolResult(
                     ToolOutcome.DEFINITIVE_FAILURE, error_category="slot_conflict"
                 )
             eid = f"evt-{uuid.uuid4().hex[:10]}"
             self._conn.execute(
                 "INSERT INTO calendar_events(event_id, calendar_id, title, start_utc, end_utc,"
-                " created_at, idempotency_key) VALUES (?,?,?,?,?,?,?)",
-                (eid, calendar_id, title, start_utc, end_utc, _now(), idempotency_key),
+                " created_at, idempotency_key, description, attendees, status, created_by_action)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    eid,
+                    calendar_id,
+                    title,
+                    start_utc,
+                    end_utc,
+                    _now(),
+                    idempotency_key,
+                    description,
+                    json.dumps(attendees or []),
+                    "CONFIRMED",
+                    idempotency_key,
+                ),
             )
             self._conn.commit()
+
+        if knob == "unknown":
+            # Accepted but unacknowledged: the row exists, the caller does not know.
+            self.fail_next_event = None
+            return ToolResult(ToolOutcome.OUTCOME_UNKNOWN, error_category="timeout")
         return ToolResult(ToolOutcome.SUCCESS, provider_id=eid)
 
     def find_event_by_key(self, idempotency_key: str) -> dict[str, Any] | None:
@@ -299,6 +368,43 @@ class SandboxService:
                 "SELECT * FROM calendar_events WHERE idempotency_key=?", (idempotency_key,)
             ).fetchone()
         return dict(row) if row else None
+
+    def calendar_events(self, calendar_id: str | None = None) -> list[dict[str, Any]]:
+        with self._lock:
+            if calendar_id:
+                rows = self._conn.execute(
+                    "SELECT * FROM calendar_events WHERE calendar_id=? ORDER BY start_utc",
+                    (calendar_id,),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM calendar_events ORDER BY start_utc"
+                ).fetchall()
+        return [dict(r) for r in rows]
+
+    def block_time(
+        self, *, calendar_id: str, title: str, start_utc: str, end_utc: str
+    ) -> str:
+        """Test/demo helper: an external writer occupies a slot."""
+        eid = f"ext-{uuid.uuid4().hex[:10]}"
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO calendar_events(event_id, calendar_id, title, start_utc, end_utc,"
+                " created_at, idempotency_key, status) VALUES (?,?,?,?,?,?,?,?)",
+                (
+                    eid,
+                    calendar_id,
+                    title,
+                    start_utc,
+                    end_utc,
+                    _now(),
+                    f"external:{eid}",
+                    "CONFIRMED",
+                ),
+            )
+            self._conn.commit()
+        return eid
+
 
     # ------------------------------------------------------------- network
     def record_network_attempt(

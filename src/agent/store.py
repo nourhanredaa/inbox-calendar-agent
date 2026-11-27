@@ -125,7 +125,53 @@ CREATE TABLE IF NOT EXISTS review_items (
     details TEXT,
     created_at TEXT NOT NULL
 );
+
+-- Durable scheduling state for one task. `offer_version` is bumped only when a
+-- *new* set of options is actually sent, so a reply can always be matched
+-- against the options that were really offered (never "the latest guess").
+CREATE TABLE IF NOT EXISTS scheduling_state (
+    task_id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL,
+    thread_id TEXT NOT NULL,
+    phase TEXT NOT NULL,              -- COLLECTING | OFFERED | SELECTED | BOOKED | CLARIFYING
+    offer_version INTEGER NOT NULL DEFAULT 0,
+    constraints_json TEXT,
+    selected_slot_id TEXT,
+    event_id TEXT,
+    timezone TEXT,
+    updated_at TEXT NOT NULL
+);
+
+-- Every option the agent actually put in an email, with the message it was sent
+-- in. Selection is resolved against these rows only.
+CREATE TABLE IF NOT EXISTS offered_slots (
+    task_id TEXT NOT NULL,
+    offer_version INTEGER NOT NULL,
+    slot_id TEXT NOT NULL,
+    ordinal INTEGER NOT NULL,
+    start_utc TEXT NOT NULL,
+    end_utc TEXT NOT NULL,
+    offered_in_message_id TEXT,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (task_id, offer_version, slot_id)
+);
+CREATE INDEX IF NOT EXISTS idx_offers ON offered_slots(task_id, offer_version);
+
+-- Serializes two tasks of the same process that aim at the same time on the
+-- same calendar. The loser re-checks and re-plans; it never books.
+CREATE TABLE IF NOT EXISTS calendar_locks (
+    calendar_id TEXT NOT NULL,
+    slot_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    start_utc TEXT NOT NULL DEFAULT '',
+    end_utc TEXT NOT NULL DEFAULT '',
+    acquired_at TEXT NOT NULL,
+    PRIMARY KEY (calendar_id, slot_id)
+);
+
 """
+
+
 
 
 class LedgerState:
@@ -149,9 +195,11 @@ class LedgerEntry:
     proposal_version: int
     created_at: str
     updated_at: str
+    depends_on: str | None = None
 
     @property
     def is_terminal_success(self) -> bool:
+
         return self.state == LedgerState.SUCCEEDED
 
 
@@ -469,9 +517,11 @@ class Store:
             proposal_version=row["proposal_version"],
             created_at=row["created_at"],
             updated_at=row["updated_at"],
+            depends_on=row["depends_on"],
         )
 
     def reserve_action(
+
         self,
         *,
         account_id: str,
@@ -489,20 +539,33 @@ class Store:
         """Atomically create the ledger row and (for sends) reserve quota.
 
         Returns (action_key, existing_entry_or_None, outcome) where outcome is
-        one of: "reserved", "duplicate", "payload_mismatch", "quota_exceeded".
+        one of: "reserved", "duplicate", "payload_mismatch", "quota_exceeded",
+        "dependency_unmet".
 
         "payload_mismatch" means the same action identity was already reserved
         with *different* content. That is never silently re-sent: it means the
         proposal changed without an explicit revision and needs a human.
+
+        "dependency_unmet" enforces the direction of the dependency: an action
+        that depends on another (a confirmation email depending on the calendar
+        event) cannot even be reserved until the dependency is SUCCEEDED. The
+        reverse is never true — the event never waits for the email.
         """
         key = self.action_key(
             account_id, task_id, action_kind, proposal_version, action_slot
         )
         ts = iso(now_utc())
         with self.tx() as conn:
+            if depends_on:
+                dep = conn.execute(
+                    "SELECT state FROM action_ledger WHERE action_key=?", (depends_on,)
+                ).fetchone()
+                if dep is None or dep["state"] != LedgerState.SUCCEEDED:
+                    return key, None, "dependency_unmet"
             row = conn.execute(
                 "SELECT * FROM action_ledger WHERE action_key=?", (key,)
             ).fetchone()
+
             if row:
                 entry = LedgerEntry(
                     action_key=row["action_key"],
@@ -559,6 +622,43 @@ class Store:
 
         return key, None, "reserved"
 
+    def reconcile_action_state(
+        self,
+        action_key: str,
+        *,
+        expected_state: str,
+        expected_updated_at: str,
+        new_state: str,
+        provider_id: str | None = None,
+        error_category: str | None = None,
+    ) -> bool:
+        """Compare-and-set for a ledger row, used by the recovery sweep.
+
+        The provider lookup happens *outside* any SQLite transaction; by the time
+        we come back the row may have been moved on by a live run. The write is
+        therefore conditional on the row still being in the state (and at the
+        revision) we observed. Returns True when the row was updated.
+        """
+        with self.tx() as conn:
+            row = conn.execute(
+                "SELECT state, updated_at FROM action_ledger WHERE action_key=?",
+                (action_key,),
+            ).fetchone()
+            if not row:
+                return False
+            if row["state"] != expected_state or row["updated_at"] != expected_updated_at:
+                return False
+            conn.execute(
+                "UPDATE action_ledger SET state=?, provider_id=COALESCE(?, provider_id),"
+                " error_category=COALESCE(?, error_category), updated_at=? WHERE action_key=?",
+                (new_state, provider_id, error_category, iso(now_utc()), action_key),
+            )
+            if new_state in (LedgerState.FAILED, LedgerState.CANCELLED_BEFORE_DISPATCH):
+                conn.execute(
+                    "UPDATE send_quota SET released=1 WHERE action_key=?", (action_key,)
+                )
+        return True
+
     def set_action_state(
         self,
         action_key: str,
@@ -566,6 +666,7 @@ class Store:
         provider_id: str | None = None,
         error_category: str | None = None,
     ) -> None:
+
         with self.tx() as conn:
             conn.execute(
                 "UPDATE action_ledger SET state=?, provider_id=COALESCE(?, provider_id),"
@@ -601,8 +702,294 @@ class Store:
         return int(row["c"])
 
     # ------------------------------------------------------------------
+    # Scheduling state
+    # ------------------------------------------------------------------
+    def get_scheduling_state(self, task_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM scheduling_state WHERE task_id=?", (task_id,)
+            ).fetchone()
+        if not row:
+            return None
+        out = dict(row)
+        if out.get("constraints_json"):
+            try:
+                out["constraints"] = json.loads(out["constraints_json"])
+            except ValueError:
+                out["constraints"] = None
+        else:
+            out["constraints"] = None
+        return out
+
+    def upsert_scheduling_state(
+        self,
+        *,
+        task_id: str,
+        account_id: str,
+        thread_id: str,
+        phase: str,
+        constraints: dict[str, Any] | None = None,
+        selected_slot_id: str | None = None,
+        event_id: str | None = None,
+        timezone_name: str | None = None,
+    ) -> None:
+        ts = iso(now_utc())
+        blob = json.dumps(constraints, default=str) if constraints is not None else None
+        with self.tx() as conn:
+            conn.execute(
+                "INSERT INTO scheduling_state(task_id, account_id, thread_id, phase,"
+                " offer_version, constraints_json, selected_slot_id, event_id, timezone,"
+                " updated_at) VALUES (?,?,?,?,0,?,?,?,?,?)"
+                " ON CONFLICT(task_id) DO UPDATE SET phase=excluded.phase,"
+                " constraints_json=COALESCE(excluded.constraints_json, constraints_json),"
+                " selected_slot_id=COALESCE(excluded.selected_slot_id, selected_slot_id),"
+                " event_id=COALESCE(excluded.event_id, event_id),"
+                " timezone=COALESCE(excluded.timezone, timezone),"
+                " updated_at=excluded.updated_at",
+                (
+                    task_id,
+                    account_id,
+                    thread_id,
+                    phase,
+                    blob,
+                    selected_slot_id,
+                    event_id,
+                    timezone_name,
+                    ts,
+                ),
+            )
+
+    def record_offer(
+        self,
+        *,
+        task_id: str,
+        account_id: str,
+        thread_id: str,
+        slots: list[dict[str, Any]],
+        timezone_name: str,
+        offered_in_message_id: str | None = None,
+    ) -> int:
+        """Persist the options that were actually offered; returns offer_version.
+
+        The version is bumped here — at the moment options are committed to an
+        outgoing message — and never when merely drafting, so a later reply is
+        always matched against what the sender could really have seen.
+        """
+        ts = iso(now_utc())
+        with self.tx() as conn:
+            row = conn.execute(
+                "SELECT offer_version FROM scheduling_state WHERE task_id=?", (task_id,)
+            ).fetchone()
+            version = (int(row["offer_version"]) if row else 0) + 1
+            if row:
+                conn.execute(
+                    "UPDATE scheduling_state SET offer_version=?, phase='OFFERED',"
+                    " timezone=COALESCE(?, timezone), updated_at=? WHERE task_id=?",
+                    (version, timezone_name, ts, task_id),
+                )
+            else:
+                conn.execute(
+                    "INSERT INTO scheduling_state(task_id, account_id, thread_id, phase,"
+                    " offer_version, timezone, updated_at) VALUES (?,?,?,?,?,?,?)",
+                    (task_id, account_id, thread_id, "OFFERED", version, timezone_name, ts),
+                )
+            for slot in slots:
+                conn.execute(
+                    "INSERT OR REPLACE INTO offered_slots(task_id, offer_version, slot_id,"
+                    " ordinal, start_utc, end_utc, offered_in_message_id, created_at)"
+                    " VALUES (?,?,?,?,?,?,?,?)",
+                    (
+                        task_id,
+                        version,
+                        slot["slot_id"],
+                        int(slot["ordinal"]),
+                        slot["start_utc"],
+                        slot["end_utc"],
+                        offered_in_message_id,
+                        ts,
+                    ),
+                )
+        return version
+
+    def attach_offer_message(
+        self, task_id: str, offer_version: int, message_id: str
+    ) -> None:
+        with self.tx() as conn:
+            conn.execute(
+                "UPDATE offered_slots SET offered_in_message_id=? WHERE task_id=?"
+                " AND offer_version=?",
+                (message_id, task_id, offer_version),
+            )
+
+    def offered_slots(
+        self, task_id: str, offer_version: int | None = None
+    ) -> list[dict[str, Any]]:
+        """Options as actually sent. With no version, the latest *sent* offer."""
+        with self._lock:
+            if offer_version is None:
+                row = self._conn.execute(
+                    "SELECT offer_version FROM scheduling_state WHERE task_id=?", (task_id,)
+                ).fetchone()
+                if not row:
+                    return []
+                offer_version = int(row["offer_version"])
+            rows = self._conn.execute(
+                "SELECT * FROM offered_slots WHERE task_id=? AND offer_version=?"
+                " ORDER BY ordinal",
+                (task_id, offer_version),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def all_offers(self, task_id: str) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM offered_slots WHERE task_id=? ORDER BY offer_version, ordinal",
+                (task_id,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def try_lock_slot(
+        self,
+        calendar_id: str,
+        slot_id: str,
+        task_id: str,
+        start_utc: str = "",
+        end_utc: str = "",
+        buffer_minutes: int = 0,
+    ) -> bool:
+        """Claim a *time range* on a calendar, not merely a slot id.
+
+        Two tasks can pick different `slot_id`s that nevertheless overlap (a
+        30-minute meeting at 10:00 and another at 10:15, or two different
+        durations starting at the same instant). Identity-only locking would
+        let both through and produce a double booking. The claim is therefore
+        an interval check inside one `IMMEDIATE` transaction: any existing lock
+        whose [start, end) — widened by the policy buffer — intersects ours
+        belongs to someone else, and we lose.
+        """
+        with self.tx() as conn:
+            row = conn.execute(
+                "SELECT task_id FROM calendar_locks WHERE calendar_id=? AND slot_id=?",
+                (calendar_id, slot_id),
+            ).fetchone()
+            if row:
+                return row["task_id"] == task_id
+
+            if start_utc and end_utc:
+                try:
+                    start = datetime.fromisoformat(start_utc)
+                    end = datetime.fromisoformat(end_utc)
+                except ValueError:
+                    start = end = None  # type: ignore[assignment]
+                if start and end:
+                    pad = timedelta(minutes=max(0, buffer_minutes))
+                    lo = iso(start - pad)
+                    hi = iso(end + pad)
+                    clash = conn.execute(
+                        "SELECT task_id FROM calendar_locks WHERE calendar_id=?"
+                        " AND start_utc <> '' AND end_utc <> ''"
+                        " AND start_utc < ? AND end_utc > ?",
+                        (calendar_id, hi, lo),
+                    ).fetchone()
+                    if clash and clash["task_id"] != task_id:
+                        return False
+
+            conn.execute(
+                "INSERT INTO calendar_locks(calendar_id, slot_id, task_id, start_utc,"
+                " end_utc, acquired_at) VALUES (?,?,?,?,?,?)",
+                (calendar_id, slot_id, task_id, start_utc, end_utc, iso(now_utc())),
+            )
+        return True
+
+    def release_slot_lock(self, calendar_id: str, slot_id: str, task_id: str) -> None:
+        with self.tx() as conn:
+            conn.execute(
+                "DELETE FROM calendar_locks WHERE calendar_id=? AND slot_id=? AND task_id=?",
+                (calendar_id, slot_id, task_id),
+            )
+
+
+    def open_dependent_actions(self, task_id: str) -> list[LedgerEntry]:
+        """Actions of this task that are not terminal, or whose dependency
+        succeeded while they themselves have not.
+
+        A task with any of these must not be reported COMPLETED: the booking may
+        exist while the confirmation has not been delivered yet.
+        """
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT action_key FROM action_ledger WHERE task_id=? AND state IN (?,?,?)",
+                (task_id, LedgerState.PREPARED, LedgerState.IN_FLIGHT, LedgerState.UNKNOWN),
+            ).fetchall()
+        out: list[LedgerEntry] = []
+        for r in rows:
+            entry = self.get_action(r["action_key"])
+            if entry:
+                out.append(entry)
+        return out
+
+    def reconcile_outcome(
+        self,
+        *,
+        task_id: str | None,
+        account_id: str,
+        message_id: str | None,
+        event_id: str | None,
+        status: str,
+        decision_reason: str = "",
+        refs: list[str] | None = None,
+    ) -> None:
+        """Bring task row, processed_messages and processed_events into one
+        consistent outcome, in a single short transaction."""
+        ts = iso(now_utc())
+        with self.tx() as conn:
+            if task_id:
+                row = conn.execute(
+                    "SELECT state_json FROM tasks WHERE task_id=?", (task_id,)
+                ).fetchone()
+                blob: dict[str, Any] = {}
+                if row and row["state_json"]:
+                    try:
+                        blob = json.loads(row["state_json"])
+                    except ValueError:
+                        blob = {}
+                merged = list(dict.fromkeys([*(blob.get("verified_result_refs") or []), *(refs or [])]))
+                blob["verified_result_refs"] = merged
+                conn.execute(
+                    "UPDATE tasks SET status=?, decision_reason=COALESCE(NULLIF(?,''),"
+                    " decision_reason), state_json=?, updated_at=? WHERE task_id=?",
+                    (status, decision_reason, json.dumps(blob, default=str), ts, task_id),
+                )
+                if message_id:
+                    conn.execute(
+                        "INSERT INTO processed_messages(account_id, task_id, message_id,"
+                        " outcome_status, processed_at) VALUES (?,?,?,?,?)"
+                        " ON CONFLICT(account_id, task_id, message_id) DO UPDATE SET"
+                        " outcome_status=excluded.outcome_status,"
+                        " processed_at=excluded.processed_at",
+                        (account_id, task_id, message_id, status, ts),
+                    )
+            if event_id:
+                conn.execute(
+                    "UPDATE processed_events SET phase='COMPLETED',"
+                    " task_id=COALESCE(?, task_id), outcome_status=?, completed_at=?"
+                    " WHERE account_id=? AND event_id=?",
+                    (task_id, status, ts, account_id, event_id),
+                )
+
+    def bind_event_task(self, account_id: str, event_id: str, task_id: str) -> None:
+        """Point the received trigger at its task before any action executes."""
+        with self.tx() as conn:
+            conn.execute(
+                "UPDATE processed_events SET task_id=? WHERE account_id=? AND event_id=?",
+                (task_id, account_id, event_id),
+            )
+
+    # ------------------------------------------------------------------
     # Local review items
     # ------------------------------------------------------------------
+
+
     def add_review_item(
         self,
         account_id: str,

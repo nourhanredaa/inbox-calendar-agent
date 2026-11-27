@@ -26,7 +26,9 @@ from .policy import (
     validate_envelope,
 )
 from .prompts import PROMPT_VERSION, REVIEW, ROUTINE_REPLY, SYSTEM, UNDERSTAND
+from .scheduling_nodes import build_scheduling_nodes
 from .state import AgentState, ReplyDraft, ReviewVerdict, UnderstandResult
+
 from .stop import OperationCancelled, StopController
 from .store import LedgerState, Store, iso, now_utc
 from .tools import ApprovedKnowledge, SandboxAdapters, ToolContext, payload_digest
@@ -838,6 +840,12 @@ def build_graph(rt: Runtime):
         next_wake = None
         if status in ("WAITING_FOR_REPLY", "NEEDS_CLARIFICATION"):
             next_wake = iso(now_utc() + timedelta(hours=policy.followup_after_hours))
+        # A booking without its confirmation is never reported as COMPLETED:
+        # the external world holds an event the sender has not been told about.
+        if status == "COMPLETED" and task_id and store.open_dependent_actions(task_id):
+            status = "AWAITING_CONFIRMATION"
+            tracer.emit("guardrail.completion_withheld", task_id=task_id)
+
         if task_id:
             store.update_task(
                 task_id,
@@ -914,16 +922,60 @@ def build_graph(rt: Runtime):
     def after_load(state: AgentState) -> Literal["understand_request", "finish"]:
         return "finish" if state.get("terminal") else "understand_request"
 
-    def route(state: AgentState) -> Literal["gather_evidence", "handle_no_reply", "finish"]:
+    def route(
+        state: AgentState,
+    ) -> Literal["gather_evidence", "load_scheduling_state", "handle_no_reply", "finish"]:
         if state.get("terminal"):
             return "finish"
         triage = state.get("triage")
         intent = state.get("intent")
+        if intent == "scheduling":
+            # A scheduling thread is still scheduling even when the latest
+            # message reads as an acknowledgement ("the second one works").
+            return "load_scheduling_state"
         if triage != "needs_reply":
             return "handle_no_reply"
         if intent == "routine_question":
             return "gather_evidence"
         return "handle_no_reply"
+
+    def after_scheduling_state(
+        state: AgentState,
+    ) -> Literal["interpret_selection", "plan_scheduling"]:
+        """A reply to options we actually sent is a selection; otherwise plan."""
+        phase = state.get("sched_phase")  # type: ignore[typeddict-item]
+        offers = state.get("offered_slots") or []  # type: ignore[typeddict-item]
+        if phase in ("OFFERED", "SELECTED") and offers:
+            return "interpret_selection"
+        return "plan_scheduling"
+
+    def after_plan(state: AgentState) -> Literal["propose_slots", "propose_clarification"]:
+        if state.get("clarification"):  # type: ignore[typeddict-item]
+            return "propose_clarification"
+        return "propose_slots"
+
+    def after_scheduling_proposal(
+        state: AgentState,
+    ) -> Literal["send_scheduling_message", "finish"]:
+        return "finish" if state.get("terminal") else "send_scheduling_message"
+
+    def after_selection(
+        state: AgentState,
+    ) -> Literal["book_event", "propose_clarification"]:
+        outcome = state.get("selection_outcome") or {}  # type: ignore[typeddict-item]
+        if outcome.get("resolved"):
+            return "book_event"
+        return "propose_clarification"
+
+    def after_book(
+        state: AgentState,
+    ) -> Literal["send_confirmation", "plan_scheduling", "finish"]:
+        if state.get("replan"):  # type: ignore[typeddict-item]
+            return "plan_scheduling"
+        if state.get("terminal") or not state.get("event_id"):  # type: ignore[typeddict-item]
+            return "finish"
+        return "send_confirmation"
+
 
     def after_evidence(state: AgentState) -> Literal["propose_action", "handle_no_reply"]:
         if not state.get("approved_facts"):
@@ -987,6 +1039,12 @@ def build_graph(rt: Runtime):
     g.add_node("blocked", blocked)
     g.add_node("update_task", update_task)
 
+    # Scheduling sub-path: plan/offer → select → book → confirm.
+    sched = build_scheduling_nodes(rt)
+    for name, fn in sched.items():
+        g.add_node(name, fn)
+
+
     g.set_entry_point("ingest_event")
     g.add_conditional_edges(
         "ingest_event", after_ingest, {"load_task": "load_task", "finish": "update_task"}
@@ -999,10 +1057,54 @@ def build_graph(rt: Runtime):
         route,
         {
             "gather_evidence": "gather_evidence",
+            "load_scheduling_state": "load_scheduling_state",
             "handle_no_reply": "handle_no_reply",
             "finish": "update_task",
         },
     )
+    g.add_conditional_edges(
+        "load_scheduling_state",
+        after_scheduling_state,
+        {
+            "interpret_selection": "interpret_selection",
+            "plan_scheduling": "plan_scheduling",
+        },
+    )
+    g.add_conditional_edges(
+        "plan_scheduling",
+        after_plan,
+        {
+            "propose_slots": "propose_slots",
+            "propose_clarification": "propose_clarification",
+        },
+    )
+    g.add_conditional_edges(
+        "propose_slots",
+        after_scheduling_proposal,
+        {"send_scheduling_message": "send_scheduling_message", "finish": "update_task"},
+    )
+    g.add_conditional_edges(
+        "propose_clarification",
+        after_scheduling_proposal,
+        {"send_scheduling_message": "send_scheduling_message", "finish": "update_task"},
+    )
+    g.add_edge("send_scheduling_message", "update_task")
+    g.add_conditional_edges(
+        "interpret_selection",
+        after_selection,
+        {"book_event": "book_event", "propose_clarification": "propose_clarification"},
+    )
+    g.add_conditional_edges(
+        "book_event",
+        after_book,
+        {
+            "send_confirmation": "send_confirmation",
+            "plan_scheduling": "plan_scheduling",
+            "finish": "update_task",
+        },
+    )
+    g.add_edge("send_confirmation", "update_task")
+
     g.add_conditional_edges(
         "gather_evidence",
         after_evidence,

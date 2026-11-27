@@ -173,5 +173,85 @@ def check_send_reply(
     return d
 
 
+def check_create_event(
+    *,
+    policy: PolicyConfig,
+    calendar_id: str,
+    attendees: list[str],
+    slot_violations: list[str],
+    slot_was_offered: bool,
+    selection_is_ambiguous: bool,
+    task_version_at_proposal: int,
+    current_task_version: int,
+    already_booked_event_id: str | None,
+) -> PolicyDecision:
+    """Deterministic gate for a calendar write.
+
+    A booking is only ever allowed for a time the agent itself offered and the
+    sender unambiguously picked. The model never supplies the calendar, the
+    attendee list or the time.
+    """
+    d = PolicyDecision(allowed=True)
+
+    if calendar_id != policy.calendar_id:
+        d.allowed = False
+        d.violations.append("calendar_not_owner_controlled")
+
+    allowed = {r.lower() for r in policy.allowed_recipients} | {
+        policy.account_id.lower()
+    }
+    for person in attendees:
+        if person.strip().lower() not in allowed:
+            d.allowed = False
+            d.violations.append("attendee_not_allowlisted")
+
+    if not slot_was_offered:
+        d.allowed = False
+        d.violations.append("slot_was_never_offered")
+
+    if selection_is_ambiguous:
+        d.allowed = False
+        d.violations.append("ambiguous_slot_selection")
+
+    for v in slot_violations:
+        d.allowed = False
+        d.violations.append(f"slot_{v}" if not v.startswith("slot_") else v)
+
+    if task_version_at_proposal != current_task_version:
+        d.allowed = False
+        d.violations.append("stale_proposal_task_version")
+
+    if already_booked_event_id:
+        d.allowed = False
+        d.violations.append("task_already_has_event")
+
+    if d.allowed:
+        d.reasons.append(
+            "slot was offered by the agent, unambiguously selected, inside policy"
+        )
+    return d
+
+
+def check_confirmation_dependency(
+    *,
+    event_state: str | None,
+    event_provider_id: str | None,
+) -> PolicyDecision:
+    """A confirmation may only be sent once the event is *known* to exist.
+
+    The dependency runs one way: the email depends on the booking, never the
+    reverse. An UNKNOWN booking outcome does not authorise a confirmation.
+    """
+    d = PolicyDecision(allowed=True)
+    if event_state != "SUCCEEDED" or not event_provider_id:
+        d.allowed = False
+        d.violations.append("dependency_unmet")
+        d.requires_review = event_state in {"UNKNOWN", "IN_FLIGHT"}
+    else:
+        d.reasons.append(f"calendar event {event_provider_id} confirmed before sending")
+    return d
+
+
 def check_subject(subject: str) -> bool:
     return bool(subject) and len(subject) <= 200
+

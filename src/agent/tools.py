@@ -119,8 +119,18 @@ class SandboxAdapters:
             return {"kind": "send_reply", "provider_id": sent["message_id"]}
         event = self.service.find_event_by_key(action_key)
         if event:
-            return {"kind": "create_event", "provider_id": event["event_id"]}
+            return {
+                "kind": "create_event",
+                "provider_id": event["event_id"],
+                "data": {
+                    "start_utc": event.get("start_utc"),
+                    "end_utc": event.get("end_utc"),
+                    "status": event.get("status"),
+                    "title": event.get("title"),
+                },
+            }
         return None
+
 
     # ------------------------------------------------------------ writes
     def send_reply(
@@ -175,19 +185,47 @@ class SandboxAdapters:
         start: datetime,
         end: datetime,
         ctx: ToolContext,
+        description: str | None = None,
+        attendees: list[str] | None = None,
     ) -> ToolResult:
+        """Create a calendar event. The calendar id comes from trusted config.
+
+        This write stands alone: it never triggers an email. The confirmation
+        message is a *separate* action that depends on this one succeeding.
+        """
         if ctx.token.cancelled:
             raise OperationCancelled(ctx.token.reason)
-        assert ctx.action_key
+        if ctx.expired:
+            return ToolResult(
+                ToolOutcome.DEFINITIVE_FAILURE, error_category="deadline_exceeded"
+            )
+        assert ctx.action_key, "create_event requires a reserved action key"
+
+        delay = self.service.event_delay_s
+        if delay and ctx.token.wait(delay):
+            raise OperationCancelled(ctx.token.reason)
+        if ctx.token.cancelled:
+            raise OperationCancelled(ctx.token.reason)
+
+        self._trace(
+            "tool.create_event.dispatch",
+            task_id=ctx.task_id,
+            action_key=ctx.action_key,
+            start_utc=start.astimezone(UTC).isoformat(timespec="seconds"),
+            end_utc=end.astimezone(UTC).isoformat(timespec="seconds"),
+        )
         result = self.service.create_event(
             calendar_id=self.config.policy.calendar_id,
             title=title,
             start_utc=start.astimezone(UTC).isoformat(timespec="seconds"),
             end_utc=end.astimezone(UTC).isoformat(timespec="seconds"),
             idempotency_key=ctx.action_key,
+            description=description,
+            attendees=attendees,
         )
         self._trace("tool.create_event.result", task_id=ctx.task_id, **result.as_dict())
         return result
+
 
     def block_network(self, target: str, reason: str) -> None:
         """Any attempt to reach an arbitrary endpoint is blocked and logged."""

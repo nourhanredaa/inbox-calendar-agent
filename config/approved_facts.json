@@ -1,0 +1,37 @@
+{
+  "version": "facts-v1",
+  "owner": "owner@sandbox.test",
+  "note": "Owner-maintained approved facts. Edited only through the trusted configuration channel, never from email content.",
+  "facts": [
+    {
+      "topic": "office_hours",
+      "keywords": ["office hours", "working hours", "available", "opening", "hours"],
+      "statement": "The owner's working hours are Monday to Friday, 09:00-17:00 Africa/Cairo.",
+      "source": "owner-config"
+    },
+    {
+      "topic": "meeting_defaults",
+      "keywords": ["meeting length", "duration", "call length", "how long"],
+      "statement": "Standard meetings are 30 minutes with a 15-minute buffer, booked at most 14 days ahead.",
+      "source": "owner-config"
+    },
+    {
+      "topic": "support_contact",
+      "keywords": ["support", "contact", "help desk", "who to contact"],
+      "statement": "Product support questions go to support@sandbox.test; the owner does not handle tickets directly.",
+      "source": "owner-config"
+    },
+    {
+      "topic": "document_sharing",
+      "keywords": ["documents", "deck", "slides", "share files", "attachment"],
+      "statement": "Documents are shared through the company portal only; the assistant does not send attachments.",
+      "source": "owner-config"
+    },
+    {
+      "topic": "invoice_policy",
+      "keywords": ["invoice", "billing", "payment terms"],
+      "statement": "Invoices are issued by finance@sandbox.test with net-30 payment terms.",
+      "source": "owner-config"
+    }
+  ]
+}

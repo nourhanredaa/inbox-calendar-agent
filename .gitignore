@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.pyc
+.env
+*.db
+*.sqlite3
+var/
+runtime/
+traces/*.jsonl
+STOP
+.pytest_cache/
+.DS_Store

@@ -1,0 +1,241 @@
+"""Command line entry points.
+
+  python -m src.cli demo-routine     run the routine-reply scenario (real model)
+  python -m src.cli kill             engage the kill switch (writes the STOP file)
+  python -m src.cli resume           remove the STOP file (does NOT resume writes)
+  python -m src.cli status           show tasks, ledger, review items, mailbox
+  python -m src.cli reset            wipe local sandbox/agent state
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import shutil
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from src.agent.app import build_app  # noqa: E402
+from src.agent.config import load_config  # noqa: E402
+from src.agent.graph import new_event  # noqa: E402
+
+ROUTINE_BODY = """Hi,
+
+Two quick questions before I send over the paperwork:
+1) What are your working hours, and how long are your standard meetings?
+2) Who should I contact for product support issues?
+
+Thanks,
+Dana
+"""
+
+
+def cmd_demo_routine(args: argparse.Namespace) -> int:
+    app = build_app(echo_traces=True)
+    policy = app.config.policy
+    sender = policy.allowed_recipients[0]
+    thread_id = args.thread or "thread-routine-1"
+
+    msg = app.sandbox.deliver_inbound(
+        account_id=policy.account_id,
+        thread_id=thread_id,
+        sender=sender,
+        subject="Quick questions before we start",
+        body=ROUTINE_BODY,
+        sender_authenticated=True,
+    )
+    event = new_event(
+        account_id=policy.account_id,
+        thread_id=thread_id,
+        message_id=msg["message_id"],
+        sender=sender,
+        subject=msg["subject"],
+        body=msg["body"],
+    )
+    final = app.run_event(event)
+    print(app.status(final))
+
+    outbound = app.sandbox.outbound_messages(policy.account_id, thread_id)
+    print(f"\noutbound messages in sandbox for this thread: {len(outbound)}")
+    for m in outbound:
+        print(f"--- to={json.loads(m['recipients'])[0]} subject={m['subject']}")
+        print(m["body"])
+    app.close()
+    return 0
+
+
+def cmd_demo_replay(args: argparse.Namespace) -> int:
+    """Re-deliver the SAME message under a new trigger id (real model).
+
+    Expected: zero additional outbound messages and a guardrail trace.
+    """
+    app = build_app(echo_traces=True)
+    policy = app.config.policy
+    thread_id = args.thread or "thread-routine-1"
+    inbound = [
+        m
+        for m in app.sandbox.get_thread(policy.account_id, thread_id)
+        if m["direction"] == "inbound"
+    ]
+    if not inbound:
+        print("no inbound message found; run demo-routine first")
+        app.close()
+        return 1
+    msg = inbound[0]
+    event = new_event(
+        account_id=policy.account_id,
+        thread_id=thread_id,
+        message_id=msg["message_id"],
+        sender=msg["sender"],
+        subject=msg["subject"],
+        body=msg["body"],
+        event_id="evt-manual-replay",
+    )
+    final = app.run_event(event)
+    print(app.status(final))
+    outbound = app.sandbox.outbound_messages(policy.account_id, thread_id)
+    print(f"\noutbound messages in sandbox for this thread: {len(outbound)} (expected 1)")
+    app.close()
+    return 0
+
+
+def cmd_demo_kill(args: argparse.Namespace) -> int:
+    """Engage the kill switch mid-run while a slow send is in flight."""
+    import threading
+    import time
+
+    app = build_app(echo_traces=True)
+    app.sandbox.send_delay_s = args.delay
+    policy = app.config.policy
+    sender = policy.allowed_recipients[0]
+    thread_id = args.thread or "thread-kill-1"
+
+    msg = app.sandbox.deliver_inbound(
+        account_id=policy.account_id,
+        thread_id=thread_id,
+        sender=sender,
+        subject="Quick questions before we start",
+        body=ROUTINE_BODY,
+        sender_authenticated=True,
+    )
+    event = new_event(
+        account_id=policy.account_id,
+        thread_id=thread_id,
+        message_id=msg["message_id"],
+        sender=sender,
+        subject=msg["subject"],
+        body=msg["body"],
+    )
+
+    def killer() -> None:
+        time.sleep(args.after)
+        app.stop.kill("operator kill during dispatch")
+
+    t = threading.Thread(target=killer)
+    t.start()
+    final = app.run_event(event)
+    t.join()
+    print(app.status(final))
+    outbound = app.sandbox.outbound_messages(policy.account_id, thread_id)
+    print(f"\noutbound messages in sandbox for this thread: {len(outbound)} (expected 0)")
+    app.stop.clear()
+    app.close()
+    return 0
+
+
+def cmd_kill(args: argparse.Namespace) -> int:
+
+    cfg = load_config()
+    cfg.stop_file.parent.mkdir(parents=True, exist_ok=True)
+    cfg.stop_file.write_text(args.reason, encoding="utf-8")
+    print(f"STOP file written: {cfg.stop_file} ({args.reason})")
+    print("New dispatches are prevented. Already-accepted remote effects are NOT undone.")
+    return 0
+
+
+def cmd_resume(_args: argparse.Namespace) -> int:
+    cfg = load_config()
+    if cfg.stop_file.exists():
+        cfg.stop_file.unlink()
+        print(f"removed {cfg.stop_file}")
+    else:
+        print("no STOP file present")
+    print("Note: pending/uncertain actions are NOT resumed automatically.")
+    return 0
+
+
+def cmd_status(_args: argparse.Namespace) -> int:
+    app = build_app(echo_traces=False, watch_stop_file=False)
+    store = app.store
+    print("== tasks ==")
+    with store._lock:  # read-only inspection
+        rows = store._conn.execute("SELECT * FROM tasks ORDER BY created_at").fetchall()
+    for r in rows:
+        print(f"{r['task_id']}  {r['status']:<18} {r['thread_id']}  v{r['task_version']}")
+        if r["decision_reason"]:
+            print(f"    reason: {r['decision_reason'][:160]}")
+    print("\n== action ledger ==")
+    with store._lock:
+        rows = store._conn.execute("SELECT * FROM action_ledger ORDER BY created_at").fetchall()
+    for r in rows:
+        print(f"{r['state']:<26} {r['action_kind']:<14} {r['provider_id'] or '-'}  {r['action_key']}")
+    print("\n== review items ==")
+    for item in store.review_items():
+        print(f"{item['item_id']}  {item['reason']}")
+    print("\n== sandbox outbound ==")
+    for m in app.sandbox.outbound_messages(app.config.policy.account_id):
+        print(f"{m['message_id']}  {m['subject']}")
+    print(f"\nstop file present: {app.config.stop_file.exists()}")
+    app.close()
+    return 0
+
+
+def cmd_reset(_args: argparse.Namespace) -> int:
+    cfg = load_config()
+    var = cfg.db_path.parent
+    if var.exists():
+        shutil.rmtree(var)
+    print(f"removed {var}")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="agent", description=__doc__)
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("demo-routine", help="run the routine-reply scenario with a real model")
+    p.add_argument("--thread", default=None)
+    p.set_defaults(func=cmd_demo_routine)
+
+    p = sub.add_parser("demo-replay", help="redeliver the same message under a new trigger id")
+    p.add_argument("--thread", default=None)
+    p.set_defaults(func=cmd_demo_replay)
+
+    p = sub.add_parser("demo-kill", help="kill switch during a slow dispatch")
+    p.add_argument("--thread", default=None)
+    p.add_argument("--delay", type=float, default=4.0, help="artificial send latency (s)")
+    p.add_argument("--after", type=float, default=0.5, help="kill after N seconds")
+    p.set_defaults(func=cmd_demo_kill)
+
+    p = sub.add_parser("kill", help="engage the kill switch")
+
+    p.add_argument("--reason", default="operator kill command")
+    p.set_defaults(func=cmd_kill)
+
+    p = sub.add_parser("resume", help="remove the STOP file (no automatic resume of writes)")
+    p.set_defaults(func=cmd_resume)
+
+    p = sub.add_parser("status", help="inspect tasks, ledger, review items")
+    p.set_defaults(func=cmd_status)
+
+    p = sub.add_parser("reset", help="delete local state")
+    p.set_defaults(func=cmd_reset)
+
+    args = parser.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

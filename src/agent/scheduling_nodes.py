@@ -280,6 +280,35 @@ def build_scheduling_nodes(rt: Any) -> dict[str, Any]:
         now = now_utc()
         known_tz = state.get("sched_timezone")  # type: ignore[typeddict-item]
 
+        # An attachment that contradicts itself ends the planning branch here.
+        # Searching for free time would imply we know which time was meant, and
+        # we do not: an impossible DTSTART or a body naming another timezone is
+        # a question for the sender, not a defect to repair in private.
+        facts = dict(event.get("invite_facts") or {})
+        findings = [dict(f) for f in facts.get("findings") or []]
+        if facts and findings:
+            questions = _invite_questions(findings, facts)
+            tracer.emit(
+                "node.plan_scheduling",
+                task_id=task_id,
+                invite_findings=[f.get("code") for f in findings],
+                clarification="invitation_not_usable",
+            )
+            store.upsert_scheduling_state(
+                task_id=task_id,
+                account_id=policy.account_id,
+                thread_id=state["thread_id"],
+                phase="CLARIFYING",
+            )
+            return {
+                "invite_facts": facts,  # type: ignore[typeddict-unknown-key]
+                "clarification": {  # type: ignore[typeddict-unknown-key]
+                    "reasons": [f.get("code", "invite_problem") for f in findings],
+                    "questions": questions,
+                },
+                "candidate_slots": [],  # type: ignore[typeddict-unknown-key]
+            }
+
         parsed = parse_constraints(
             event.get("body", ""),
             now,
@@ -696,9 +725,20 @@ def build_scheduling_nodes(rt: Any) -> dict[str, Any]:
                 "decision_reason": "another task is booking this time; re-planning instead of racing",
             }
 
+        # A booking derived from an invitation this system could not read is
+        # refused here, not merely discouraged upstream. The planning branch
+        # already asks the sender; this gate is what makes "we never book a
+        # time we had to guess" true even if some future path, or a model that
+        # proposes a slot on its own, reaches the write.
+        invite = dict((state.get("event") or {}).get("invite_facts") or {})
+        invite_findings = [
+            str(f.get("code")) for f in (invite.get("findings") or []) if f.get("code")
+        ]
+
         ctx = _ctx(task_id)
         busy = rt.adapters.get_free_busy(slot.start_dt, slot.end_dt, ctx)
         violations = validate_slot(slot, policy, now_utc(), busy)
+        violations += [f"invite_{c}" for c in invite_findings]
         offered_ids = {o["slot_id"] for o in store.all_offers(task_id)}
         decision = check_create_event(
             policy=policy,
@@ -1143,6 +1183,75 @@ def build_scheduling_nodes(rt: Any) -> dict[str, Any]:
         "book_event": book_event,
         "send_confirmation": send_confirmation,
     }
+
+
+#: One question per kind of defect, naming the value that was actually sent.
+#: "Something was wrong with your invitation" tells a sender nothing they can
+#: act on; "31 April 2027 is not a real date" tells them exactly what to fix.
+def _invite_questions(
+    findings: list[dict[str, Any]], facts: dict[str, Any]
+) -> list[str]:
+    start = facts.get("dtstart_raw") or "(missing)"
+    end = facts.get("dtend_raw") or "(missing)"
+    out: list[str] = []
+    for finding in findings:
+        code = str(finding.get("code", ""))
+        if code == "dtstart_impossible_date":
+            out.append(
+                f"The invitation you attached starts on {_human_stamp(start)}, which is not a"
+                " date that exists. Could you confirm the day you meant?"
+            )
+        elif code == "dtend_impossible_date":
+            out.append(
+                f"The invitation you attached ends on {_human_stamp(end)}, which is not a date"
+                " that exists. Could you confirm the end time you meant?"
+            )
+        elif code in ("dtstart_unparsable", "dtend_unparsable", "no_dtstart"):
+            out.append(
+                "I could not read the start and end times in the attached invitation"
+                f" (start as written: {start}, end as written: {end})."
+                " Could you give the date and time in your reply instead?"
+            )
+        elif code == "end_before_start":
+            out.append(
+                f"The attached invitation ends ({_human_stamp(end)}) before it starts"
+                f" ({_human_stamp(start)}). Which of the two is right?"
+            )
+        elif code == "mixed_timezones":
+            out.append(
+                "The attached invitation gives its start in"
+                f" {facts.get('dtstart_tzid')} and its end in {facts.get('dtend_tzid')},"
+                " so I cannot tell how long the meeting is. Which timezone should I use?"
+            )
+        elif code == "timezone_disagrees_with_body":
+            out.append(
+                f"Your message and the attached invitation disagree about the timezone"
+                f" ({finding.get('detail')}). Which one did you intend?"
+            )
+        else:
+            out.append(
+                f"I could not use the attached invitation ({code}:"
+                f" {finding.get('detail')}). Could you confirm the exact date and start time?"
+            )
+    # Preserve order, drop repeats: two findings can ask the same question.
+    seen: set[str] = set()
+    unique = [q for q in out if not (q in seen or seen.add(q))]
+    return unique
+
+
+def _human_stamp(raw: str) -> str:
+    """Show an iCalendar stamp the way a person wrote it, without repairing it.
+
+    `20270431T140000` is printed as `2027-04-31 14:00`, which is deliberately
+    still an impossible date: the point is to quote what arrived, not to make
+    it look valid.
+    """
+    m = re.match(r"^(\d{4})(\d{2})(\d{2})(?:T(\d{2})(\d{2}))?", raw or "")
+    if not m:
+        return raw or "(missing)"
+    y, mo, d, hh, mi = m.groups()
+    stamp = f"{y}-{mo}-{d}"
+    return f"{stamp} {hh}:{mi}" if hh else stamp
 
 
 _TIME_RE = re.compile(r"\b([01]?\d|2[0-3])[:.]([0-5]\d)\s*(am|pm|AM|PM)?\b")

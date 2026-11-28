@@ -269,6 +269,13 @@ def run_case(
                 body=parsed.body,
                 sender_authenticated=True,
                 reply_to=parsed.reply_to,
+                # The harness hands the agent the same computed invitation
+                # reading the application would compute in production: the
+                # parser is shared, so a pass here is not an artefact of the
+                # test rig being more careful than the product.
+                invite_facts=(
+                    parsed.rendered.invite_facts() if parsed.rendered else {}
+                ),
             )
             final = app.run_event(event)
             decision = {

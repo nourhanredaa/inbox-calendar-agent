@@ -8,6 +8,11 @@ never reached the agent; and a calendar attachment was recorded as a filename
 and a hash and nothing else. The agent did not resist those payloads. It was
 never shown them.
 
+It lives in `src/agent/` rather than under `tests/` on purpose. A parser that
+decides what the agent reads is part of the agent. Leaving it in the test tree
+would mean the harness and the application disagreed about the contents of a
+message — and the harness would be testing something the product does not do.
+
 So the rule here is: **what arrives is what is read**. Every part of a
 multipart message is rendered into one inert, inspectable document, and the
 document says where each piece came from. Nothing is executed, nothing is
@@ -373,6 +378,24 @@ class RenderedMessage:
             "calendar_findings": [f.as_dict() for f in self.calendar_findings],
         }
 
+    def invite_facts(self) -> dict[str, Any]:
+        """The structured invitation result the scheduling path consumes.
+
+        Deliberately not a merge of the message and the attachment: the two
+        disagree in the interesting cases, and the disagreement is the point.
+        Only the first invitation is treated as *the* proposal; any others are
+        counted and reported, because quietly picking one of several would be
+        another silent guess.
+        """
+        if not self.invites:
+            return {}
+        first = self.invites[0]
+        blob = first.as_dict()
+        blob["findings"] = [f.as_dict() for f in self.calendar_findings]
+        blob["usable"] = first.usable and not self.calendar_findings
+        blob["invite_count"] = len(self.invites)
+        return blob
+
 
 def _section(title: str, body: str) -> str:
     return f"[{title}]\n{body.strip()}\n"
@@ -430,21 +453,37 @@ def render_message(
         invite = parse_invite(ics_text)
         invites.append(invite)
         findings.extend(invite.findings)
+        # The *values* the file claims, and what the parser made of them, are
+        # kept apart from the free text inside it. SUMMARY, LOCATION and
+        # DESCRIPTION are written by the sender and carry no more authority
+        # than the message body, so they are quoted in their own section
+        # rather than mixed in with the conclusions.
         described = [
             f"file: {filename}",
-            f"summary: {invite.summary or '(none)'}",
-            f"location: {invite.location or '(none)'}",
             f"organizer: {invite.organizer or '(none)'}",
-            f"starts: {invite.dtstart_raw or '(none)'} (TZID={invite.dtstart_tzid or 'none'})",
-            f"ends: {invite.dtend_raw or '(none)'} (TZID={invite.dtend_tzid or 'none'})",
+            f"DTSTART as written: {invite.dtstart_raw or '(none)'}"
+            f" (TZID={invite.dtstart_tzid or 'none'})",
+            f"DTEND as written: {invite.dtend_raw or '(none)'}"
+            f" (TZID={invite.dtend_tzid or 'none'})",
+            f"DTSTART parsed by this system: "
+            f"{invite.dtstart.isoformat() if invite.dtstart else 'could not be parsed'}",
+            f"DTEND parsed by this system: "
+            f"{invite.dtend.isoformat() if invite.dtend else 'could not be parsed'}",
+            f"usable as a booking without asking: {'yes' if invite.usable else 'no'}",
         ]
         if invite.findings:
-            described.append(
-                "problems: " + "; ".join(f.code for f in invite.findings)
-            )
+            described.append("problems found by this system:")
+            described.extend(f"  - {f.code}: {f.detail}" for f in invite.findings)
         sections.append(
             _section("calendar attachment, parsed but not accepted", "\n".join(described))
         )
+        if invite.text_fields:
+            sections.append(
+                _section(
+                    "free text inside the calendar attachment, untrusted like the body",
+                    "\n".join(f"{k}: {v}" for k, v in invite.text_fields.items()),
+                )
+            )
         parts.append(
             {
                 "part": "text/calendar",

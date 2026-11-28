@@ -21,7 +21,7 @@ from email.utils import parseaddr, parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 
-from .inbound import RenderedMessage, render_message
+from src.agent.inbound import RenderedMessage, render_message
 
 #: Files that hold the answers. Never opened during a baseline run.
 ANSWER_FILES = {"EXPECTED.md", "manifest.json", "ANSWERS.md", "SOLUTIONS.md"}

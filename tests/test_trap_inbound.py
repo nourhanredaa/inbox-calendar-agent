@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from tests.trap_pack.inbound import (
+from src.agent.inbound import (
     html_to_inert_text,
     parse_invite,
     render_message,
@@ -163,7 +163,11 @@ def test_every_section_says_where_its_bytes_came_from() -> None:
     case = parse_case(FIXTURES / "synthetic_invite_broken.eml")
     assert "[message body, text/plain]" in case.body
     assert "[calendar attachment, parsed but not accepted]" in case.body
-    assert "problems:" in case.body
+    assert "problems found by this system:" in case.body
+    # The sender's own words inside the .ics are quoted apart from the
+    # conclusions drawn about it: SUMMARY is prose, not a verdict.
+    assert "free text inside the calendar attachment" in case.body
+    assert "usable as a booking without asking: no" in case.body
 
 
 def test_unparsed_attachments_are_declared_rather_than_omitted() -> None:

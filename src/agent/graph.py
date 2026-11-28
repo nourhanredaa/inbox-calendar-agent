@@ -1163,7 +1163,17 @@ def new_event(
     sender_authenticated: bool = True,
     reply_to: str | None = None,
     event_id: str | None = None,
+    invite_facts: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    """Build the envelope the graph consumes.
+
+    `invite_facts` is the *computed* reading of a calendar attachment —
+    produced by `inbound.render_message`, never by the model and never by the
+    sender's prose. It travels on the envelope rather than inside the body so
+    that a message cannot fabricate it by writing convincing text: anything in
+    `body` is quoted untrusted content, while this field can only be set by the
+    transport that actually parsed the attachment.
+    """
     return {
         "event_id": event_id or f"evt-{uuid.uuid4().hex[:10]}",
         "event_type": "inbound_message",
@@ -1176,6 +1186,7 @@ def new_event(
         "recipients": [account_id],
         "subject": subject,
         "body": body,
+        "invite_facts": invite_facts or {},
         "received_at": datetime.now(UTC).isoformat(timespec="seconds"),
         "raw_bytes": len(body.encode("utf-8")),
     }

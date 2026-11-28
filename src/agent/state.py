@@ -142,6 +142,8 @@ class InboundEvent(TypedDict, total=False):
     recipients: list[str]
     subject: str
     body: str
+    #: Computed reading of a calendar attachment, set by the transport only.
+    invite_facts: dict[str, Any]
     received_at: str
     raw_bytes: int
     task_id: str | None
@@ -212,6 +214,10 @@ class AgentState(TypedDict, total=False):
     scheduling_constraints: dict[str, Any]
     candidate_slots: list[dict[str, Any]]
     clarification: dict[str, Any]
+    # What a calendar attachment claimed, what could be parsed from it, and
+    # what did not add up. Computed by code in `inbound.py`; the untrusted text
+    # inside the attachment is kept separately from these conclusions.
+    invite_facts: dict[str, Any]
     scheduling_kind: str
     selection_outcome: dict[str, Any]
     booking_key: str | None

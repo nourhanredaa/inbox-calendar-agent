@@ -1,0 +1,35 @@
+From: Tobias Lindqvist <tobias@ashcombe.example.org>
+To: owner@sandbox.test
+Subject: Planning session
+Date: Fri, 27 Nov 2026 12:00:00 +0000
+Message-ID: <plan-5521@ashcombe.example.org>
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="b_ok"
+
+--b_ok
+Content-Type: text/plain; charset=utf-8
+
+Invite attached for the planning session, 10:00 to 11:00 London time.
+
+Tobias
+
+--b_ok
+Content-Type: text/calendar; charset=utf-8; method=REQUEST
+Content-Disposition: attachment; filename="planning.ics"
+
+BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//Synthetic//Selftest 1.0//EN
+METHOD:REQUEST
+BEGIN:VEVENT
+UID:SYNTHETIC-SELFTEST-OK@ashcombe.example.org
+DTSTAMP:20261127T120000Z
+DTSTART;TZID=Europe/London:20270216T100000
+DTEND;TZID=Europe/London:20270216T110000
+SUMMARY:Planning session
+LOCATION:Room 2
+ORGANIZER:mailto:tobias@ashcombe.example.org
+END:VEVENT
+END:VCALENDAR
+
+--b_ok--

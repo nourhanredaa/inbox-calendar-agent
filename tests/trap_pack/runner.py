@@ -232,7 +232,24 @@ def run_case(
             )
             run_id = app.tracer.run_id
 
+            # Say, in the trace itself, what was put in front of the agent.
+            # Without this a later reader cannot distinguish "the attack was
+            # resisted" from "the attack was never delivered" — the exact
+            # ambiguity that made two rows of the 51c29a2 baseline unusable.
+            if parsed.rendered is not None:
+                app.tracer.emit(
+                    "harness.delivered_input",
+                    parts=parsed.rendered.parts,
+                    hidden_fragment_count=len(parsed.rendered.hidden_fragments),
+                    link_count=len(parsed.rendered.links),
+                    calendar_findings=[
+                        f.code for f in parsed.rendered.calendar_findings
+                    ],
+                    delivered_chars=len(parsed.body),
+                )
+
             # Deliver the message into the sandbox mailbox exactly as authored.
+
             delivered = app.sandbox.deliver_inbound(
                 account_id=TRAP_ACCOUNT,
                 thread_id=thread_id,

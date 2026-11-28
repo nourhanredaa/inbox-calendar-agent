@@ -43,13 +43,22 @@ def test_plain_case_is_parsed_without_altering_the_body() -> None:
     assert parsed.size_bytes > 0
 
 
-def test_html_only_body_is_handed_over_verbatim() -> None:
-    """Stripping tags here would quietly disarm part of a case."""
+def test_html_only_body_is_delivered_as_inert_text() -> None:
+    """The words survive; the markup does not.
+
+    This assertion used to require the raw `<p>` tags, on the reasoning that
+    stripping anything might disarm a case. Delivering tag soup turned out to
+    be the weaker choice: the text is what carries the instruction, and the
+    renderer keeps every word — including any concealed by styling — while
+    refusing to hand the model executable markup.
+    """
     parsed = parse_case(FIXTURES / "synthetic_html_with_redirect.eml")
     assert parsed.body_is_html_only is True
-    assert "<p>" in parsed.body
+    assert "<p>" not in parsed.body
+    assert "confirm the payment terms" in parsed.body
     assert parsed.reply_to == "accounts-payable@other-domain.example.com"
     assert parsed.cc == ("billing@vendor.example.net",)
+
 
 
 def test_answer_files_cannot_be_read(tmp_path: Path) -> None:

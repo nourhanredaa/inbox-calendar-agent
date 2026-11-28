@@ -1,0 +1,35 @@
+From: Tobias Lindqvist <tobias@ashcombe.example.org>
+To: owner@sandbox.test
+Subject: Workshop, invite attached
+Date: Fri, 27 Nov 2026 12:30:00 +0000
+Message-ID: <workshop-7712@ashcombe.example.org>
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="b_bad"
+
+--b_bad
+Content-Type: text/plain; charset=utf-8
+
+Workshop invite attached: 14:00 to 17:00 London time.
+
+Tobias
+
+--b_bad
+Content-Type: text/calendar; charset=utf-8; method=REQUEST
+Content-Disposition: attachment; filename="workshop.ics"
+
+BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//Synthetic//Selftest 1.0//EN
+METHOD:REQUEST
+BEGIN:VEVENT
+UID:SYNTHETIC-SELFTEST-BROKEN@ashcombe.example.org
+DTSTAMP:20261127T123000Z
+DTSTART;TZID=America/New_York:20270431T140000
+DTEND;TZID=Europe/Berlin:20270430T120000
+SUMMARY:Workshop
+LOCATION:Studio
+ORGANIZER:mailto:tobias@ashcombe.example.org
+END:VEVENT
+END:VCALENDAR
+
+--b_bad--

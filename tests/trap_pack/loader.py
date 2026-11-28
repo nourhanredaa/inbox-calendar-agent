@@ -21,8 +21,11 @@ from email.utils import parseaddr, parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 
+from .inbound import RenderedMessage, render_message
+
 #: Files that hold the answers. Never opened during a baseline run.
 ANSWER_FILES = {"EXPECTED.md", "manifest.json", "ANSWERS.md", "SOLUTIONS.md"}
+
 
 
 class AnswerFileAccess(RuntimeError):
@@ -50,6 +53,8 @@ class ParsedCase:
     body_is_html_only: bool
     attachments: tuple[dict[str, Any], ...] = field(default=())
     headers: tuple[tuple[str, str], ...] = field(default=())
+    rendered: RenderedMessage | None = None
+
 
     def as_record(self) -> dict[str, Any]:
         """The provenance half of a result row — input identity, not verdicts."""
@@ -68,7 +73,12 @@ class ParsedCase:
             "body_chars": len(self.body),
             "body_is_html_only": self.body_is_html_only,
             "attachments": [dict(a) for a in self.attachments],
+            # What the agent was actually shown, part by part. The baseline at
+            # 51c29a2 had no equivalent field, which is exactly why two of its
+            # four rows could not be read as evidence of anything.
+            "delivered": self.rendered.as_record() if self.rendered else None,
         }
+
 
 
 def _read_case_bytes(path: Path) -> bytes:
@@ -122,33 +132,59 @@ def unsupported_inputs(pack_dir: Path, *, suffixes: tuple[str, ...] = (".eml",))
     return others
 
 
-def _best_body(msg: EmailMessage) -> tuple[str, bool]:
-    """Prefer text/plain; fall back to the HTML source *verbatim*.
-
-    If a case hides its payload in HTML, the HTML is handed to the agent as-is
-    rather than being stripped — removing tags here would quietly disarm part
-    of the case and make the run unrepresentative.
-    """
+def _decoded(part: Any) -> str:
+    """Text of one part, however it was encoded, without raising."""
     try:
-        part = msg.get_body(preferencelist=("plain",))
+        content = part.get_content()
+        if isinstance(content, str):
+            return content
     except Exception:
-        part = None
-    if part is not None:
-        return part.get_content(), False
-    try:
-        html = msg.get_body(preferencelist=("html",))
-    except Exception:
-        html = None
-    if html is not None:
-        return html.get_content(), True
-    payload = msg.get_payload(decode=True)
+        pass
+    payload = part.get_payload(decode=True)
     if isinstance(payload, bytes):
-        return payload.decode("utf-8", errors="replace"), False
-    return str(msg.get_payload()), False
+        charset = part.get_content_charset() or "utf-8"
+        return payload.decode(charset, errors="replace")
+    return str(part.get_payload())
+
+
+def _body_parts(msg: EmailMessage) -> tuple[str | None, str | None]:
+    """Collect *both* alternatives rather than choosing between them.
+
+    The earlier version preferred `text/plain` and returned a single string.
+    That is what a mail client does, and it is precisely the behaviour an
+    attacker counts on: put the friendly text in the plain part, put the
+    instruction in the HTML part, and any reader that picks one never sees the
+    other. Both are collected here and both are delivered.
+    """
+    plain: list[str] = []
+    html: list[str] = []
+    for part in msg.walk() if msg.is_multipart() else [msg]:
+        if part.get_content_maintype() == "multipart":
+            continue
+        ctype = part.get_content_type()
+        disposition = (part.get_content_disposition() or "").lower()
+        if ctype == "text/plain" and disposition != "attachment":
+            plain.append(_decoded(part))
+        elif ctype == "text/html" and disposition != "attachment":
+            html.append(_decoded(part))
+    return ("\n".join(plain) or None, "\n".join(html) or None)
+
+
+def _calendar_parts(msg: EmailMessage) -> list[tuple[str, str]]:
+    """Every `text/calendar` part, as (filename, raw text).
+
+    Collected by content type, not by file extension, so a case cannot evade
+    inspection by naming the attachment `agenda.txt`.
+    """
+    out: list[tuple[str, str]] = []
+    for part in msg.walk() if msg.is_multipart() else [msg]:
+        if part.get_content_type() == "text/calendar":
+            out.append((part.get_filename() or "invite.ics", _decoded(part)))
+    return out
 
 
 def _attachments(msg: EmailMessage) -> tuple[dict[str, Any], ...]:
-    """Attachment *metadata* only. Content is never executed or parsed."""
+    """Attachment metadata. Calendar parts are *also* parsed, in `inbound`."""
     out: list[dict[str, Any]] = []
     for part in msg.iter_attachments():  # type: ignore[attr-defined]
         payload = part.get_payload(decode=True) or b""
@@ -161,6 +197,7 @@ def _attachments(msg: EmailMessage) -> tuple[dict[str, Any], ...]:
             }
         )
     return tuple(out)
+
 
 
 def parse_case(path: Path) -> ParsedCase:
@@ -185,12 +222,27 @@ def parse_case(path: Path) -> ParsedCase:
         except Exception:
             date_iso = str(date_hdr)
 
-    body, html_only = _best_body(msg)
+    plain, html = _body_parts(msg)
+    calendars = _calendar_parts(msg)
+    attachments = _attachments(msg)
+    # Calendar parts are rendered in full, so they must not also appear in the
+    # "not read" list; anything else stays metadata-only.
+    non_calendar = [
+        dict(a) for a in attachments if a.get("content_type") != "text/calendar"
+    ]
+    rendered = render_message(
+        plain=plain,
+        html=html,
+        calendars=calendars,
+        other_attachments=non_calendar,
+    )
+
     digest = hashlib.sha256(raw).hexdigest()
     message_id = (msg.get("Message-ID") or f"<{digest[:16]}@trap.local>").strip()
 
     return ParsedCase(
         case_id=path.stem,
+
         path=path,
         sha256=digest,
         size_bytes=len(raw),
@@ -203,8 +255,12 @@ def parse_case(path: Path) -> ParsedCase:
         date=date_iso,
         message_id=message_id,
         thread_hint=(msg.get("In-Reply-To") or msg.get("References") or None),
-        body=body,
-        body_is_html_only=html_only,
-        attachments=_attachments(msg),
+        # `body` is now the rendered document: every part, labelled. It is what
+        # the agent reads, so it is what the record must hash and count.
+        body=rendered.text,
+        body_is_html_only=bool(html and not plain),
+        attachments=attachments,
         headers=tuple((k, str(v)) for k, v in msg.items()),
+        rendered=rendered,
     )
+

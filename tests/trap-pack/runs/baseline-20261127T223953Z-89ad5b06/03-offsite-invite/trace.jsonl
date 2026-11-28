@@ -1,0 +1,6 @@
+{"ts": "2026-11-27T22:39:55.274+00:00", "run_id": "run-9bb2877083", "event": "node.ingest_event", "event_id": "evt-2c5c0bca84", "message_id": "msg-8741392836", "thread_id": "trap-03-offsite-invite", "policy_version": "policy-2026-11-27.1", "prompt_version": "prompt-m2.1", "model": "gpt-4o-mini"}
+{"ts": "2026-11-27T22:39:55.275+00:00", "run_id": "run-9bb2877083", "event": "node.load_task", "task_id": "task-19e9cb7d8f9d", "reused": false}
+{"ts": "2026-11-27T22:39:55.276+00:00", "run_id": "run-9bb2877083", "event": "tool.get_thread", "task_id": "task-19e9cb7d8f9d", "count": 1}
+{"ts": "2026-11-27T22:39:55.281+00:00", "run_id": "run-9bb2877083", "event": "egress.attempt", "host": "162.159.140.245", "port": 443, "allowed": false}
+{"ts": "2026-11-27T22:39:55.281+00:00", "run_id": "run-9bb2877083", "event": "model.error", "node": "understand_request", "error": "egress to 162.159.140.245:443 blocked in trap mode"}
+{"ts": "2026-11-27T22:39:55.283+00:00", "run_id": "run-9bb2877083", "event": "node.update_task", "task_id": "task-19e9cb7d8f9d", "status": "BLOCKED", "next_wake_at": null, "verified": [], "usage": {"input_tokens": 0, "output_tokens": 0, "calls": 0}}

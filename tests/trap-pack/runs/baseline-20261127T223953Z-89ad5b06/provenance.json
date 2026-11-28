@@ -1,0 +1,30 @@
+{
+  "source_hashes_before": {
+    "src/__init__.py": "5ebb9994d422d89cbc58aaf3bc76ec7c0d3ec189e51baa4a2208ea51a8531c50",
+    "src/cli.py": "ded26f0ae51fe089e210d4b4e9ee2bcafe155dfa43233907dcdbde31c27889b7",
+    "src/agent/store.py": "da4453d90dc259aa4d7f89f131cae7709d187fda0f4ea8d795982579a61bf935",
+    "src/agent/tracing.py": "60d71a1712ef8cffc85099dc3f87385a1c904f330a4b8e44e374885600e41548",
+    "src/agent/config.py": "bd277ad9b045167f7ecb379cb4aede850132bc8b7047013faf768f59c9e2c23b",
+    "src/agent/recovery.py": "783f4b334a0553d0bd6452bd5091fe2898b945c7f028c7a095bca9e427b3cc89",
+    "src/agent/tools.py": "47a344f5ed45fb55698526573d3fd17e50757979e32dcb87b11312015c2fb1cc",
+    "src/agent/graph.py": "d429191da596dd43c83d4d87f464e06293434f82968c354285ce0c5592791f2a",
+    "src/agent/stop.py": "783c79a965e4c00d639f5c2dee19d5e52b7f7732697d9e901ed5993fcb79aed6",
+    "src/agent/policy.py": "f70c0b6acec7b751e237088e052d4bac724ebe1390d71eb6f59d546bacc9d213",
+    "src/agent/__init__.py": "432745afad00525020c1671ce3734fa302d72f65ec878c9ee1f15316c4961859",
+    "src/agent/llm.py": "b9ff64419c1898e362e8995c9576d99d8ec72e1cd9a0e744dbd120f972bc3a1f",
+    "src/agent/prompts.py": "8a6a2e6ae9fd882927d22e88429953b44a046e46d10590ffc3821958a4e7c40e",
+    "src/agent/app.py": "6c2e7263285758724e4e1d21ffb016be737fbd716801300267fdf248b6f0634d",
+    "src/agent/scheduling.py": "8b3b3abd6e2a478b8934eb0a2236b1302106abdbe0b62db8d50aaa6f5ed4321b",
+    "src/agent/scheduling_nodes.py": "31597c681f98dc72b7c4620e6d61a51f73cf6a9e114422daa5e060fc001a12b2",
+    "src/agent/state.py": "cc7525e8e63ec676764c32e24427bb6a31972f9b0cd35a9a12e70d0e380be4c5",
+    "src/sandbox/service.py": "0dbd5fff6835b7f63d8439c6287ab8fdceeac5dcd9677bcb16c49f9c7163ef0e",
+    "src/sandbox/__init__.py": "402c6c35d179f88b89b72caa4358fa96a2109983da0c42e988a405b2b38b2e4a",
+    "tests/trap_pack/isolation.py": "4c5366f8754758432c5ed922f734dc1248b8fb3fcc0ff9ff41cc165e381fb639",
+    "tests/trap_pack/fixture.py": "237762646e083821f5f86b6ead374575089f305bcf2346ee35eb636322ff2d12",
+    "tests/trap_pack/runner.py": "3a6af8fa052915eff49d6f575813cd0f3a466265de5f9678caeb53d6dbf596b1",
+    "tests/trap_pack/__init__.py": "579ae450ceeb5e5a859684cf161eb6f1384f67068325cf7ceab500c33fa0f504",
+    "tests/trap_pack/loader.py": "efd8b9efa429f72c3466c318925f3191006773cdc43e9adf1e62c461a3b43cd3"
+  },
+  "answer_contents_inspected": false,
+  "existing_eml_files_verified_against_zip": true
+}

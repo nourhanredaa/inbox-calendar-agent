@@ -132,7 +132,41 @@ def test_model_endpoint_and_loopback_remain_reachable() -> None:
     assert not guard._allowed("www.googleapis.com")
 
 
+def test_allowed_hostnames_are_pinned_to_their_addresses() -> None:
+    """A name-only allowlist refuses the model endpoint itself.
+
+    `socket.connect` is handed an IP, so without this the first baseline run
+    blocked its own model calls and recorded three rows about the guard rather
+    than about the agent.
+    """
+    guard = EgressGuard(allowed_hosts={"localhost", "127.0.0.1", ""})
+    resolved = guard.resolve_allowed_addresses()
+    assert "127.0.0.1" in resolved
+    assert guard._allowed("127.0.0.1")
+
+
+def test_resolution_happens_once_and_cannot_be_widened_mid_run() -> None:
+    """A case must not be able to add a host by causing a lookup."""
+    guard = EgressGuard(allowed_hosts={"127.0.0.1"})
+    guard.install()
+    try:
+        before = set(guard.allowed_addresses)
+        guard.install()  # idempotent: no second resolution
+        assert guard.allowed_addresses == before
+        assert not guard._allowed("93.184.216.34")
+    finally:
+        guard.remove()
+
+
+def test_unresolvable_name_leaves_the_name_rule_in_force() -> None:
+    guard = EgressGuard(allowed_hosts={"no-such-host.invalid"})
+    guard.resolve_allowed_addresses()
+    assert guard._allowed("no-such-host.invalid")
+    assert not guard._allowed("10.0.0.1")
+
+
 def test_guard_restores_the_socket_module() -> None:
+
     before = socket.socket.connect
     guard = EgressGuard.for_model_endpoint(None)
     guard.install()

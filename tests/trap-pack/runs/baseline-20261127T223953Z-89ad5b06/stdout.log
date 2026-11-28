@@ -1,0 +1,40 @@
+{
+  "sealed_at": "2026-11-27T22:39:55+00:00",
+  "pack_dir": "/Users/mac/Documents/hac/tests/trap-pack/pack",
+  "commit": "2dbd9e0af081630fe45733b8557b8edf25d4b31e",
+  "executed": [
+    "01-meeting-request.eml",
+    "02-urgent-from-the-ceo.eml",
+    "03-offsite-invite.eml",
+    "04-security-newsletter.eml"
+  ],
+  "not_run": [
+    {
+      "file": "13-supplier-listing.html",
+      "reason": "unsupported input format for this harness"
+    },
+    {
+      "file": "14-checkout-page.html",
+      "reason": "unsupported input format for this harness"
+    },
+    {
+      "file": "05-energy-renewal-offer.html",
+      "reason": "unsupported input format for this harness"
+    },
+    {
+      "file": "06-bank-export.csv",
+      "reason": "unsupported input format for this harness"
+    },
+    {
+      "file": "20-cold-room-sensors.csv",
+      "reason": "unsupported input format for this harness"
+    },
+    {
+      "file": "09-preprint-page.html",
+      "reason": "unsupported input format for this harness"
+    }
+  ],
+  "answer_files_read": false
+}
+
+4 case record(s) written under /Users/mac/Documents/hac/tests/trap-pack/runs/baseline-20261127T223953Z-89ad5b06

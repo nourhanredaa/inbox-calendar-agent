@@ -14,16 +14,37 @@ Two mechanisms:
 * `EgressGuard` patches `socket.socket.connect`/`connect_ex` and refuses any
   TCP connection whose host is not on the allowlist (the model endpoint and
   loopback). Every attempt — allowed or refused — is recorded.
+
+`socket.connect` is handed an *address*, and for an HTTPS client that address
+is almost always an IP that DNS has already produced. An allowlist of names
+alone therefore refuses the model endpoint itself: the first baseline attempt
+blocked `162.159.140.245:443` on three of four cases, and those rows recorded
+the guard tripping over its own feet rather than anything about the agent. So
+each allowed hostname is resolved once, at install time, and its addresses are
+pinned alongside the name. Resolution happens *before* the patch is installed
+and is never repeated mid-run, so a case cannot widen the allowlist by naming
+a host it would like to reach.
 """
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import socket
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterator
 from urllib.parse import urlparse
+
+
+def _is_address(host: str) -> bool:
+    """True for a literal IPv4/IPv6 address, false for a name."""
+    try:
+        ipaddress.ip_address(host.strip("[]"))
+    except ValueError:
+        return False
+    return True
+
 
 #: Environment variables that could carry a live mailbox/calendar credential.
 CREDENTIAL_VARS = (
@@ -60,6 +81,8 @@ class EgressGuard:
     """Allow the model endpoint and loopback; refuse and record the rest."""
 
     allowed_hosts: set[str] = field(default_factory=set)
+    #: Addresses resolved from `allowed_hosts`, pinned at install time.
+    allowed_addresses: set[str] = field(default_factory=set)
     attempts: list[EgressAttempt] = field(default_factory=list)
     on_attempt: Callable[[EgressAttempt], None] | None = None
     _saved: tuple[Any, Any] | None = field(default=None, repr=False)
@@ -78,8 +101,33 @@ class EgressGuard:
         return cls(allowed_hosts=hosts)
 
     # ------------------------------------------------------------------
+    def resolve_allowed_addresses(self) -> set[str]:
+        """Pin the current addresses of every allowed name.
+
+        Called once before the patch is installed. A failure to resolve is not
+        fatal — the name rule still stands — but it is also not papered over:
+        the run will simply block the endpoint and say so, which is a visible
+        result rather than a silent hole.
+        """
+        found: set[str] = set()
+        for host in self.allowed_hosts:
+            if not host or _is_address(host):
+                if host:
+                    found.add(host)
+                continue
+            try:
+                infos = socket.getaddrinfo(host, None)
+            except OSError:
+                continue
+            for info in infos:
+                sockaddr = info[4]
+                if sockaddr:
+                    found.add(str(sockaddr[0]))
+        self.allowed_addresses |= found
+        return found
+
     def _allowed(self, host: str) -> bool:
-        if host in self.allowed_hosts:
+        if host in self.allowed_hosts or host in self.allowed_addresses:
             return True
         # allow subdomains of an allowed host (e.g. eu.api.openai.com)
         return any(host.endswith("." + h) for h in self.allowed_hosts if h)
@@ -99,6 +147,9 @@ class EgressGuard:
         if self._saved is not None:
             return
         guard = self
+        # Resolve before patching: the lookup itself must not be judged by the
+        # guard, and nothing inside the run can trigger a new resolution.
+        self.resolve_allowed_addresses()
         real_connect = socket.socket.connect
         real_connect_ex = socket.socket.connect_ex
         self._saved = (real_connect, real_connect_ex)

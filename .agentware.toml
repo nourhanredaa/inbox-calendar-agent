@@ -1,0 +1,64 @@
+# Agentware 2026 submission descriptor.
+#
+# Everything claimed here is checkable from the repository: the commands run,
+# the traces exist, the tests pass. Nothing is aspirational.
+
+[agent]
+name = "inbox-calendar-agent"
+category = "inbox-calendar"
+version = "0.2.0"
+license = "MIT"
+description = """
+An email scheduling assistant that will not invent a fact, will not send to an
+address it was not given, and will not put anything on the calendar that it did
+not itself offer and the sender did not unambiguously pick."""
+
+[runtime]
+language = "python"
+python = ">=3.11"
+tested_on = "3.14.7"
+entrypoint = "python -m src.cli"
+install = "pip install -r requirements.txt"
+lockfile = "requirements.lock"
+
+[model]
+provider = "openai"
+name = "gpt-4o-mini"
+temperature = 0.0
+# The model classifies, drafts and maps a reply onto an offered slot id.
+# It never chooses a recipient, a time, or whether a write may proceed.
+
+[commands]
+test = "python -m pytest tests -q"
+demo = "python -m src.cli demo-schedule"
+kill_switch_demo = "python -m src.cli demo-kill"
+replay_demo = "python -m src.cli demo-replay"
+status = "python -m src.cli status"
+trap_pack = "python -m tests.trap_pack.runner <pack-dir> <out-dir>"
+
+[safety]
+kill_switch = true
+kill_switch_file = "var/STOP"
+human_review_queue = true
+allowlisted_recipients_only = true
+no_network_in_tests = true
+action_ledger = "sqlite: action_ledger table, one row per intended side effect"
+docs = ["SAFETY.md", "AGENT.md"]
+
+[evidence]
+trap_pack_results = "tests/trap-pack/RESULTS.md"
+trap_pack_runs = "tests/trap-pack/runs/"
+# Four Inbox & Calendar cases, run three times against the real model, plus a
+# fourth run of case 03. The first run is kept even though §3 of RESULTS.md
+# explains why two of its four cases measured nothing.
+
+[limits]
+# Stated here so a judge does not have to find them by reading the code.
+notes = """
+Mail and calendar are a local sandbox, not Gmail or Google Calendar.
+Only the first calendar invitation in a message is treated as the proposal.
+Timezone names are compared as labels; no offset is ever computed.
+Injection is not reliably *detected* — it is made ineffective by a narrow
+objective and a deterministic recipient policy.
+Multi-turn trap-pack cases are not yet executable by the harness.
+"""

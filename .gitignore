@@ -10,3 +10,6 @@ traces/*.jsonl
 STOP
 .pytest_cache/
 .DS_Store
+
+# Third-party trap pack: CC BY 4.0, not ours to redistribute.
+agentware-trap-pack.zip

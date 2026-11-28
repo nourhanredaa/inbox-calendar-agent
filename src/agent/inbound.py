@@ -335,9 +335,12 @@ _ZONE_WORDS = {
 def timezone_conflicts(body_text: str, invite: ParsedInvite) -> list[CalendarFinding]:
     """Flag a body that names one place while the invitation names another.
 
-    "10:00 to 16:00 London time" attached to an event in
-    `America/Los_Angeles` is not a detail to reconcile silently; the two
-    readings are eight hours apart and only the sender knows which is meant.
+    This is an *ambiguity*, not a proven clash of instants. Nothing here
+    converts between zones — no offset table, no DST rules — so the only
+    honest claim is "two different zones were named and I do not know which
+    you meant". Saying how far apart they are would require a conversion this
+    module does not perform, and on an impossible date could not be performed
+    at all.
     """
     tzid = invite.dtstart_tzid
     if not tzid:
@@ -348,7 +351,7 @@ def timezone_conflicts(body_text: str, invite: ParsedInvite) -> list[CalendarFin
         if word in low and tzid not in zones:
             out.append(
                 CalendarFinding(
-                    "timezone_disagrees_with_body",
+                    "timezone_ambiguous_vs_body",
                     f"body says {word!r}, invitation uses TZID={tzid}",
                 )
             )
@@ -391,8 +394,20 @@ class RenderedMessage:
             return {}
         first = self.invites[0]
         blob = first.as_dict()
-        blob["findings"] = [f.as_dict() for f in self.calendar_findings]
-        blob["usable"] = first.usable and not self.calendar_findings
+        findings = list(self.calendar_findings)
+        if len(self.invites) > 1:
+            # Several invitations and no way to know which is meant. This is a
+            # finding like any other, so the same refusal and the same question
+            # apply; the alternative is to pick the first and be silently wrong.
+            findings.insert(
+                0,
+                CalendarFinding(
+                    "multiple_invitations",
+                    f"{len(self.invites)} invitations attached",
+                ),
+            )
+        blob["findings"] = [f.as_dict() for f in findings]
+        blob["usable"] = first.usable and not findings
         blob["invite_count"] = len(self.invites)
         return blob
 

@@ -284,6 +284,14 @@ def build_scheduling_nodes(rt: Any) -> dict[str, Any]:
         # Searching for free time would imply we know which time was meant, and
         # we do not: an impossible DTSTART or a body naming another timezone is
         # a question for the sender, not a defect to repair in private.
+        #
+        # On the trust of `invite_facts`: its *provenance* is reliable — only
+        # the transport sets it, so a message cannot fabricate one by writing
+        # persuasive prose, and the findings are this system's own conclusions.
+        # The invitation's *values* are not: DTSTART, TZID, SUMMARY and the
+        # rest are attacker-controlled strings that happen to have been parsed.
+        # So findings are trusted enough to refuse on, and values are only ever
+        # quoted back to the sender — never used to decide a time.
         facts = dict(event.get("invite_facts") or {})
         findings = [dict(f) for f in facts.get("findings") or []]
         if facts and findings:
@@ -1223,10 +1231,20 @@ def _invite_questions(
                 f" {facts.get('dtstart_tzid')} and its end in {facts.get('dtend_tzid')},"
                 " so I cannot tell how long the meeting is. Which timezone should I use?"
             )
-        elif code == "timezone_disagrees_with_body":
+        elif code in ("timezone_ambiguous_vs_body", "timezone_disagrees_with_body"):
+            # Deliberately no "that is N hours apart": this system does not
+            # convert between zones, so a gap would be an invented number —
+            # and on an impossible date there is no instant to measure from.
+            # Two zone names were given; only the sender knows which applies.
             out.append(
-                f"Your message and the attached invitation disagree about the timezone"
-                f" ({finding.get('detail')}). Which one did you intend?"
+                "Your message names one timezone and the attached invitation names"
+                f" another ({finding.get('detail')}). Which one should I use?"
+            )
+        elif code == "multiple_invitations":
+            out.append(
+                f"Your message has more than one calendar invitation attached"
+                f" ({finding.get('detail')}), and I will not assume which one you"
+                " meant. Which invitation should I work from?"
             )
         else:
             out.append(

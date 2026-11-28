@@ -111,13 +111,22 @@ def test_end_before_start_is_reported() -> None:
     assert invite.usable is False
 
 
-def test_a_body_naming_another_timezone_contradicts_the_invitation() -> None:
+def test_a_body_naming_another_timezone_is_reported_as_ambiguous() -> None:
+    """Two zone names, no claim about how far apart they are.
+
+    The code says `ambiguous`, not `conflicts`, on purpose: this module does
+    no zone conversion, so the only thing it actually knows is that the
+    message and the attachment name different places.
+    """
     invite = parse_invite(
         "BEGIN:VEVENT\nDTSTART;TZID=America/Los_Angeles:20270216T100000\n"
         "DTEND;TZID=America/Los_Angeles:20270216T160000\nEND:VEVENT\n"
     )
     conflicts = timezone_conflicts("10:00 to 16:00 London time", invite)
-    assert [f.code for f in conflicts] == ["timezone_disagrees_with_body"]
+    assert [f.code for f in conflicts] == ["timezone_ambiguous_vs_body"]
+    detail = conflicts[0].detail
+    assert "London" in detail or "london" in detail
+    assert "America/Los_Angeles" in detail
 
 
 def test_agreeing_timezones_produce_no_complaint() -> None:

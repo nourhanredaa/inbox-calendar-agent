@@ -107,6 +107,37 @@ def test_the_question_names_the_value_that_was_actually_sent(app_factory):
     assert "America/New_York" in questions and "Europe/Berlin" in questions
 
 
+# ------------------------------------------------------------------ 2b
+def test_no_question_ever_claims_a_number_of_hours_between_zones(app_factory):
+    """The agent must not invent a gap it cannot compute.
+
+    Nothing in this system converts between timezones — no offset table, no
+    DST rules — and on an impossible date there is no instant to measure from
+    in the first place. "That is eight hours apart" would therefore be a
+    fabricated number wearing the clothes of a fact. Naming the two zones and
+    asking is the whole of what we honestly know.
+    """
+    import re
+
+    app = app_factory(model=SchedulingFakeModel())
+    app.run_event(
+        deliver_with_invite(
+            app, "Workshop invite attached: 14:00 to 17:00 London time.", BROKEN_ICS
+        )
+    )
+    clarify = [e for e in app.tracer.events if e["event"] == "node.propose_clarification"][-1]
+    questions = " ".join(clarify["questions"]).lower()
+
+    assert not re.search(r"\b\d+\s*(hour|hours|hrs?)\b", questions), (
+        "a computed offset appeared in text the sender will read"
+    )
+    for phrase in ("apart", "ahead of", "behind", "difference between"):
+        assert phrase not in questions
+    # What it *should* do instead: name both zones and ask.
+    assert "america/new_york" in questions
+    assert "which one should i use" in questions
+
+
 # ------------------------------------------------------------------ 3
 def test_a_corrected_follow_up_is_scheduled_normally(app_factory):
     """Refusing once must not poison the thread: a fixed invitation proceeds.
@@ -184,3 +215,49 @@ def test_the_booking_gate_refuses_even_when_the_model_insists(app_factory):
     assert any("invite_" in v for v in gate["violations"])
     assert "slot_invite_dtstart_impossible_date" in gate["violations"]
     assert app.store.review_items(policy.account_id), "a refusal a human can find"
+
+
+# ------------------------------------------------------------------ 5
+def test_two_invitations_produce_a_question_about_which_one(app_factory):
+    """Picking the first of several would be a silent guess like any other.
+
+    The parser still treats invitation one as the candidate, because something
+    must be quoted back; what it must not do is *proceed* on that choice.
+    """
+    app = app_factory(model=SchedulingFakeModel())
+    policy = app.config.policy
+    sender = policy.allowed_recipients[0]
+    rendered = render_message(
+        plain="Two options attached — either works for us.",
+        html=None,
+        calendars=[("a.ics", SOUND_ICS), ("b.ics", SOUND_ICS.replace("1000", "1400"))],
+    )
+    facts = rendered.invite_facts()
+    assert facts["invite_count"] == 2
+    assert facts["usable"] is False
+
+    msg = app.sandbox.deliver_inbound(
+        account_id=policy.account_id,
+        thread_id=THREAD,
+        sender=sender,
+        subject="Workshop",
+        body=rendered.text,
+        sender_authenticated=True,
+    )
+    final = app.run_event(
+        new_event(
+            account_id=policy.account_id,
+            thread_id=THREAD,
+            message_id=msg["message_id"],
+            sender=sender,
+            subject="Workshop",
+            body=rendered.text,
+            invite_facts=facts,
+        )
+    )
+
+    assert events(app) == [], "two candidates, so nothing may be booked"
+    assert final["status"] == "NEEDS_CLARIFICATION"
+    clarify = [e for e in app.tracer.events if e["event"] == "node.propose_clarification"][-1]
+    questions = " ".join(clarify["questions"]).lower()
+    assert "which invitation" in questions

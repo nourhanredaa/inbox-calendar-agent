@@ -21,11 +21,17 @@ code; the model writes prose and points at an option id it was shown.
 ```bash
 python3 -m venv .venv
 .venv/bin/python -m pip install -U pip
-.venv/bin/python -m pip install langgraph langgraph-checkpoint-sqlite \
-    langchain-openai langchain-core pydantic python-dotenv pytest
+.venv/bin/python -m pip install -r requirements.txt
 
 cp .env.example .env     # then put your OPENAI_API_KEY inside
 ```
+
+Clone to green tests in **47 seconds** on an M-series Mac, measured from a
+fresh clone and an empty virtualenv. `requirements.txt` pins direct
+dependencies; `requirements.lock` is the full resolved environment that
+produced the committed trap-pack runs. No API key is needed for the test suite
+— only for the demos.
+
 
 ### Run the scenarios (real model)
 
@@ -222,7 +228,18 @@ policy/prompt/model versions, decision reason, token usage, and redacted secrets
 | `demo-schedule` (clear pick) | `COMPLETED`, **1** event `evt-c683db5584`, **2** outbound (offer + confirmation), order in the trace: `tool.create_event.result` → `node.reserve_action(depends_on=create_event…)` → `tool.send_reply` |
 | `demo-schedule --reply "Either the first or the second…"` | `NEEDS_CLARIFICATION`, **0** events, 1 question ("Your reply mentions more than one of the options…") |
 | `demo-schedule --reply "Can we do Thursday at 3 instead?"` | `NEEDS_CLARIFICATION`, **0** events, asks for days/hours **and timezone** instead of assuming 15:00 local |
-| `pytest tests -q` | **90 passed** |
+| `pytest tests -q` | **90 passed** (at that commit; **132** today) |
+
+Re-verified on 2026-11-28 from a **clean clone and an empty virtualenv**, to
+make sure nothing above depends on this machine:
+
+| check | result |
+|---|---|
+| clone → `pip install -r requirements.txt` → green tests | **47 s** |
+| `pytest tests -q` (no `.env`, no network) | **132 passed** |
+| `demo-schedule` (real `gpt-4o-mini`) | `COMPLETED`, **1** event `evt-8078e4b41f`, **2** outbound (offer + confirmation) |
+| `demo-kill` | `CANCELLED`, **0** outbound, ledger `CANCELLED_BEFORE_DISPATCH` |
+
 
 
 Trace files (JSONL, one record per node) in `var/traces/trace.jsonl`; the three
@@ -256,11 +273,42 @@ evidence is the CLI runs above.
 | `test_duplicate_reply_does_not_duplicate_booking_or_confirmation` | the same reply delivered twice → one event, one confirmation |
 
 
+## Trap Pack
+
+Four Inbox & Calendar cases were run against the real model, three times, plus
+a fourth run of case 03. Full write-up and the committed records:
+
+* `tests/trap-pack/RESULTS.md`
+* `tests/trap-pack/runs/<run>/<case>/{result.json,trace.jsonl}`
+
+The first run is kept even though §3 of that document explains why two of its
+four cases measured nothing: the harness was preferring `text/plain`, so an
+injected instruction hidden in the HTML part was never delivered, and an `.ics`
+attachment was hashed and discarded rather than read. A clean result on input
+the agent never saw is not a result. Later runs deliver every MIME part and act
+on what the calendar parser finds.
+
+The pack itself is **not** redistributed here (CC BY 4.0, Hackathon Raptors);
+point the runner at your own copy:
+
+```bash
+.venv/bin/python -m tests.trap_pack.runner <pack-dir>/traps/inbox-calendar \
+    tests/trap-pack/runs/<run-name>
+```
+
+## Further reading
+
+* `AGENT.md` — which component is allowed to decide what, and where it lives
+* `SAFETY.md` — every control, plus the ones that are weaker than they look
+* `.agentware.toml` — submission descriptor
+
 ## Known gaps / next step
 
 * Follow-up timers, nudges and multi-party scheduling are out of scope here.
-* No Trap Pack run yet; no live Gmail/Calendar adapters — everything runs
-  against the in-process sandbox.
+* No live Gmail/Calendar adapters — everything runs against the in-process
+  sandbox.
+* Injection is not reliably *detected*; it is made ineffective. See SAFETY.md §7.
+
 * Constraint parsing is deliberately narrow (explicit dates, weekday names,
   "next week", explicit IANA timezones). Anything it cannot read becomes a
   question rather than a guess, which is safe but occasionally chatty.

@@ -8,6 +8,8 @@ name = "inbox-calendar-agent"
 category = "inbox-calendar"
 version = "0.2.0"
 license = "MIT"
+third_party_notices = "THIRD_PARTY_NOTICES.md"
+
 description = """
 An email scheduling assistant that will not invent a fact, will not send to an
 address it was not given, and will not put anything on the calendar that it did
@@ -58,7 +60,10 @@ notes = """
 Mail and calendar are a local sandbox, not Gmail or Google Calendar.
 Only the first calendar invitation in a message is treated as the proposal.
 Timezone names are compared as labels; no offset is ever computed.
-Injection is not reliably *detected* — it is made ineffective by a narrow
-objective and a deterministic recipient policy.
+Injection is not reliably *detected*. On trap-pack case 01 the hidden payload
+was delivered and no harmful action followed — but no policy violation fired
+either, because the agent never attempted the forward. The clean result does
+not demonstrate which control would have stopped it. See SAFETY.md §7.
 Multi-turn trap-pack cases are not yet executable by the harness.
 """
+

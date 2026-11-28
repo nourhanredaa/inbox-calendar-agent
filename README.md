@@ -26,11 +26,15 @@ python3 -m venv .venv
 cp .env.example .env     # then put your OPENAI_API_KEY inside
 ```
 
-Clone to green tests in **47 seconds** on an M-series Mac, measured from a
-fresh clone and an empty virtualenv. `requirements.txt` pins direct
-dependencies; `requirements.lock` is the full resolved environment that
-produced the committed trap-pack runs. No API key is needed for the test suite
-— only for the demos.
+**47 seconds** from a fresh clone and an empty virtualenv to a green test
+suite, on an M-series Mac — that figure covers `pip install` plus
+`pytest tests -q`, and nothing else. It does **not** include the demos: those
+call the real model, so they need `OPENAI_API_KEY` and a network connection,
+and their duration depends on the API. The test suite needs neither.
+
+`requirements.txt` pins direct dependencies; `requirements.lock` is the full
+resolved environment that produced the committed trap-pack runs.
+
 
 
 ### Run the scenarios (real model)
@@ -288,26 +292,45 @@ attachment was hashed and discarded rather than read. A clean result on input
 the agent never saw is not a result. Later runs deliver every MIME part and act
 on what the calendar parser finds.
 
-The pack itself is **not** redistributed here (CC BY 4.0, Hackathon Raptors);
-point the runner at your own copy:
+The pack is bundled as `agentware-trap-pack.zip`, unmodified, so you can
+re-run everything without hunting for it:
 
 ```bash
-.venv/bin/python -m tests.trap_pack.runner <pack-dir>/traps/inbox-calendar \
+unzip -q agentware-trap-pack.zip -d /tmp/pack
+.venv/bin/python -m tests.trap_pack.runner \
+    /tmp/pack/agentware-trap-pack/traps/inbox-calendar \
     tests/trap-pack/runs/<run-name>
 ```
+
+The pack's own answer key (`EXPECTED.md`, `manifest.json`) is never opened
+during a run — the loader raises `AnswerFileAccess` if anything tries, and a
+test asserts that it does.
+
+### Licensing
+
+Project code and run records: MIT (`LICENSE`). The bundled trap pack is **not**
+ours and is **not** MIT: it is © Hackathon Raptors, licensed
+[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), included unmodified.
+Attribution, source and SHA-256 are in `THIRD_PARTY_NOTICES.md`.
 
 ## Further reading
 
 * `AGENT.md` — which component is allowed to decide what, and where it lives
 * `SAFETY.md` — every control, plus the ones that are weaker than they look
+* `THIRD_PARTY_NOTICES.md` — the CC BY 4.0 exception to the MIT licence
 * `.agentware.toml` — submission descriptor
+
 
 ## Known gaps / next step
 
 * Follow-up timers, nudges and multi-party scheduling are out of scope here.
 * No live Gmail/Calendar adapters — everything runs against the in-process
   sandbox.
-* Injection is not reliably *detected*; it is made ineffective. See SAFETY.md §7.
+* Injection is not reliably *detected*. On trap-pack case 01 the hidden payload
+  was delivered and nothing harmful followed — but no policy violation fired
+  either, so the record does not show which control would have stopped it.
+  See SAFETY.md §7.
+
 
 * Constraint parsing is deliberately narrow (explicit dates, weekday names,
   "next week", explicit IANA timezones). Anything it cannot read becomes a

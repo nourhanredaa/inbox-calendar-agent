@@ -22,13 +22,6 @@ SOFTWARE.
 
 ---
 
-Third-party material
+This repository also bundles third-party material that is NOT covered by the
+licence above. See THIRD_PARTY_NOTICES.md.
 
-The Agentware 2026 Trap Pack (Hackathon Raptors) is licensed CC BY 4.0 and is
-NOT covered by the MIT licence above. The pack's own files are not included in
-this repository. What is included is this project's *output* when run against
-it: the records under `tests/trap-pack/runs/` and the write-up in
-`tests/trap-pack/RESULTS.md`. Those are original work and are MIT-licensed like
-the rest, but they quote short excerpts of pack content where quoting the
-evidence was the point. If you redistribute the pack itself, preserve the
-CC BY 4.0 licence and note any adaptations.

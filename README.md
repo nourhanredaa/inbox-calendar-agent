@@ -48,7 +48,10 @@ resolved environment that produced the committed trap-pack runs.
 
 .venv/bin/python -m src.cli demo-replay   # same message, new trigger -> 0 extra sends
 .venv/bin/python -m src.cli demo-kill     # kill switch during dispatch -> 0 sends
+.venv/bin/python -m src.cli demo-followup # nobody replies -> exactly 1 nudge, a day later
+.venv/bin/python -m src.cli sweep --at 2026-12-01T09:00  # "what would you do then?"
 .venv/bin/python -m src.cli recover       # reconcile leftovers from interrupted runs
+
 .venv/bin/python -m src.cli status        # tasks, ledger, review items, mailbox
 .venv/bin/python -m src.cli resume        # remove STOP file (does NOT resume writes)
 ```
@@ -143,6 +146,43 @@ Three rules are structural, not prompt advice:
   any clock time that is not one of them, the prose is discarded and the body
   is rebuilt from the approved data — a correct list is never appended to text
   that still names a wrong hour.
+
+### Acting when nothing arrives (follow-ups)
+
+Every node above is triggered by an incoming message. A follow-up is the one
+thing the agent does unprompted, so it is built so that *not running* is always
+safe:
+
+```
+update_task (status = WAITING_FOR_REPLY)
+   │ writes one row in scheduled_work: due_at, expires_at, task_version
+   │ (dedupe key has no timestamp → scheduling twice is one row)
+   ▼
+… process may die, restart, or sit idle for a week …
+   │
+sweep (cron, CLI, or test with a fake clock — any number of them at once)
+   │ claim_work: one IMMEDIATE transaction decides the single winner
+   ▼
+check_send_followup   re-evaluated now, against the live task and thread
+   ├── replied / completed / version bumped / killed / over quota → CANCELLED
+   ├── past expires_at ───────────────────────────────────────────► EXPIRED
+   └── allowed ─► send through the same ledger + quota path as any reply
+```
+
+* **No timer owns the intention.** There is no `sleep`, no background thread
+  and no daemon: the row in `scheduled_work` *is* the schedule, so it survives
+  a crash and can be inspected or cancelled like any other record.
+* **Scheduling is not sending.** Every reason to stay silent is checked at send
+  time, not at schedule time — including whether the sender replied in a run
+  the agent has not processed yet (read from the mailbox, not from task state).
+* **Late means stop, not hurry.** A follow-up older than its grace window is
+  retired as `EXPIRED`; it is never sent "better late than never".
+* **One is the limit.** `max_followups_per_task` defaults to 1 and the nudge
+  text is fixed, not generated — there is no new information to interpret, so
+  involving the model would only add a way to invent one.
+* **Due times respect working hours.** A follow-up that comes due at 02:00 or
+  on a Saturday is moved to the next working morning in the owner's timezone.
+
 
 
 
@@ -244,9 +284,20 @@ make sure nothing above depends on this machine:
 | `demo-schedule` (real `gpt-4o-mini`) | `COMPLETED`, **1** event `evt-8078e4b41f`, **2** outbound (offer + confirmation) |
 | `demo-kill` | `CANCELLED`, **0** outbound, ledger `CANCELLED_BEFORE_DISPATCH` |
 
+Follow-ups, re-verified on 2026-11-29 with the real model (`demo-followup`,
+which runs turn 1 for real and then asks the sweeper what it would do at three
+different moments — no waiting):
+
+| moment | result |
+|---|---|
+| one hour after the offer | `examined=0 sent=0` — the row exists but is not due |
+| one minute after `due_at` | `sent=1`, subject `Re: Intro call` (same thread), disclosure present |
+| one minute later again | `examined=0 sent=0` — one nudge is the whole policy |
+
 
 
 Trace files (JSONL, one record per node) in `var/traces/trace.jsonl`; the three
+
 scheduling runs above are also kept verbatim as
 `var/traces/demo-schedule-happy.log`, `…-ambiguous.log`,
 `…-counterproposal.log`.
@@ -323,8 +374,14 @@ Attribution, source and SHA-256 are in `THIRD_PARTY_NOTICES.md`.
 
 ## Known gaps / next step
 
-* Follow-up timers, nudges and multi-party scheduling are out of scope here.
+* Follow-ups exist but are **pull-based**: something must call `sweep`
+  (cron, systemd timer, or by hand). There is no supervised daemon, so a host
+  that never runs the command simply never nudges — chosen because a missing
+  nudge is harmless and an unsupervised background sender is not.
+* Multi-party scheduling (more than one counterparty per thread) is out of
+  scope; the follow-up and offer logic assume a single sender.
 * No live Gmail/Calendar adapters — everything runs against the in-process
+
   sandbox.
 * Injection is not reliably *detected*. On trap-pack case 01 the hidden payload
   was delivered and nothing harmful followed — but no policy violation fired

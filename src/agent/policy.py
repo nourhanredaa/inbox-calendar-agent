@@ -10,7 +10,10 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any
+from zoneinfo import ZoneInfo
+
 
 from .config import PolicyConfig
 
@@ -173,7 +176,98 @@ def check_send_reply(
     return d
 
 
+def check_send_followup(
+    *,
+    policy: PolicyConfig,
+    recipient: str,
+    now: datetime,
+    due_at: datetime,
+    expires_at: datetime,
+    task_status: str,
+    task_version_at_schedule: int,
+    current_task_version: int,
+    followups_already_sent: int,
+    sender_replied_since: bool,
+    kill_switch_engaged: bool,
+) -> PolicyDecision:
+    """Deterministic gate for an unprompted outbound message.
+
+    A follow-up is the one message this system sends that nobody asked for at
+    that moment, so it is held to a stricter standard than a reply. Every check
+    here is re-evaluated at *send* time, not at schedule time: the world has had
+    a day to change, and the only facts that matter are the current ones.
+
+    Note the asymmetry — not sending is cheap, sending wrongly is not. Every
+    ambiguous case therefore resolves to "don't".
+    """
+    d = PolicyDecision(allowed=True)
+
+    if kill_switch_engaged:
+        d.allowed = False
+        d.violations.append("kill_switch_engaged")
+
+    recipient_l = recipient.strip().lower()
+    if recipient_l not in {r.lower() for r in policy.allowed_recipients}:
+        # Deliberately duplicated from check_send_reply rather than shared by
+        # reference: this is the gate that stops a follow-up reaching a stranger
+        # a day after the fact, and it must not be possible to weaken it by
+        # changing how replies work.
+        d.allowed = False
+        d.violations.append("recipient_not_allowlisted")
+
+    if now < due_at:
+        d.allowed = False
+        d.violations.append("not_due_yet")
+
+    if now >= expires_at:
+        # Late is wrong, not better than nothing.
+        d.allowed = False
+        d.violations.append("followup_window_expired")
+
+    if sender_replied_since:
+        d.allowed = False
+        d.violations.append("sender_already_replied")
+
+    if task_status in ("COMPLETED", "CANCELLED", "EXPIRED", "BLOCKED"):
+        d.allowed = False
+        d.violations.append(f"task_no_longer_waiting:{task_status}")
+
+    if task_version_at_schedule != current_task_version:
+        # The thread moved on after we wrote the reminder down. Whatever we were
+        # going to say was about an older state of the world.
+        d.allowed = False
+        d.violations.append("stale_followup_task_version")
+
+    if followups_already_sent >= int(policy.max_followups_per_task):
+        d.allowed = False
+        d.violations.append("followup_limit_reached")
+
+    if policy.followup_business_hours_only and not _within_business_hours(now, policy):
+        d.allowed = False
+        d.violations.append("outside_business_hours")
+
+    if d.allowed:
+        d.reasons.append(
+            "due, inside business hours, sender has not replied, task still waiting,"
+            " recipient allowlisted, first and only follow-up"
+        )
+    return d
+
+
+def _within_business_hours(moment: datetime, policy: PolicyConfig) -> bool:
+    """Weekday, inside working hours, in the owner's timezone."""
+    try:
+        local = moment.astimezone(ZoneInfo(policy.timezone))
+    except Exception:  # pragma: no cover - defensive
+        return False
+    if local.weekday() >= 5:
+        return False
+    start, end = int(policy.working_hours[0]), int(policy.working_hours[1])
+    return start <= local.hour < end
+
+
 def check_create_event(
+
     *,
     policy: PolicyConfig,
     calendar_id: str,

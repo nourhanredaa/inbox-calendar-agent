@@ -157,9 +157,45 @@ CREATE TABLE IF NOT EXISTS offered_slots (
 );
 CREATE INDEX IF NOT EXISTS idx_offers ON offered_slots(task_id, offer_version);
 
+-- Work the agent intends to do *later*, written down before any timer exists.
+-- The row, not an in-process timer, is the commitment: a restart loses every
+-- timer and no timers survive a crash, but these rows do. Nothing here fires
+-- on its own; a sweeper claims due rows and the normal policy gates still
+-- apply when the work is actually done.
+--
+-- `dedupe_key` is what makes "at most one follow-up per thread" true across
+-- restarts and across concurrent sweepers: it is UNIQUE, so a second attempt
+-- to schedule the same intent is rejected by the database rather than by a
+-- check that could race.
+CREATE TABLE IF NOT EXISTS scheduled_work (
+    work_id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    thread_id TEXT NOT NULL,
+    kind TEXT NOT NULL,               -- follow_up
+    dedupe_key TEXT NOT NULL UNIQUE,
+    due_at TEXT NOT NULL,             -- UTC ISO; earliest moment it may run
+    expires_at TEXT NOT NULL,         -- after this it is pointless, not late
+    state TEXT NOT NULL,              -- PENDING | CLAIMED | DONE | CANCELLED | EXPIRED
+    cancel_reason TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    claimed_by TEXT,
+    claimed_at TEXT,
+    -- The task version at the moment the work was scheduled. If the task has
+    -- moved on, the follow-up is stale by definition and is dropped rather
+    -- than sent against a world that changed.
+    task_version_at_schedule INTEGER NOT NULL DEFAULT 0,
+    payload TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sched_due ON scheduled_work(state, due_at);
+CREATE INDEX IF NOT EXISTS idx_sched_task ON scheduled_work(task_id, state);
+
 -- Serializes two tasks of the same process that aim at the same time on the
 -- same calendar. The loser re-checks and re-plans; it never books.
 CREATE TABLE IF NOT EXISTS calendar_locks (
+
     calendar_id TEXT NOT NULL,
     slot_id TEXT NOT NULL,
     task_id TEXT NOT NULL,
@@ -907,6 +943,168 @@ class Store:
                 "DELETE FROM calendar_locks WHERE calendar_id=? AND slot_id=? AND task_id=?",
                 (calendar_id, slot_id, task_id),
             )
+
+    # ------------------------------------------------------------------
+    # Scheduled work (durable timers)
+    # ------------------------------------------------------------------
+    def schedule_work(
+        self,
+        *,
+        account_id: str,
+        task_id: str,
+        thread_id: str,
+        kind: str,
+        dedupe_key: str,
+        due_at: datetime,
+        expires_at: datetime,
+        task_version: int,
+        payload: dict[str, Any] | None = None,
+    ) -> tuple[str | None, str]:
+        """Write down an intention to act later. Returns (work_id, outcome).
+
+        Outcome is "scheduled" or "duplicate". The uniqueness of `dedupe_key`
+        is what prevents two follow-ups for the same thread, even if two
+        processes decide to schedule one at the same moment: the second INSERT
+        fails at the database level rather than depending on a read-then-write
+        that could interleave.
+
+        Nothing is promised about *when* this runs beyond "not before due_at".
+        A timer is a wish; the row is the commitment.
+        """
+        ts = iso(now_utc())
+        work_id = f"work-{uuid.uuid4().hex[:12]}"
+        try:
+            with self.tx() as conn:
+                conn.execute(
+                    "INSERT INTO scheduled_work(work_id, account_id, task_id, thread_id, kind,"
+                    " dedupe_key, due_at, expires_at, state, task_version_at_schedule, payload,"
+                    " created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        work_id,
+                        account_id,
+                        task_id,
+                        thread_id,
+                        kind,
+                        dedupe_key,
+                        iso(due_at),
+                        iso(expires_at),
+                        "PENDING",
+                        int(task_version),
+                        json.dumps(payload or {}, default=str),
+                        ts,
+                        ts,
+                    ),
+                )
+        except sqlite3.IntegrityError:
+            return None, "duplicate"
+        return work_id, "scheduled"
+
+    def due_work(
+        self, now: datetime, *, kind: str | None = None, limit: int = 50
+    ) -> list[dict[str, Any]]:
+        """PENDING rows whose time has come. Read-only; claiming is separate."""
+        stamp = iso(now)
+        sql = (
+            "SELECT * FROM scheduled_work WHERE state='PENDING' AND due_at <= ?"
+            + (" AND kind=?" if kind else "")
+            + " ORDER BY due_at LIMIT ?"
+        )
+        args: tuple[Any, ...] = (stamp, kind, limit) if kind else (stamp, limit)
+        with self._lock:
+            rows = self._conn.execute(sql, args).fetchall()
+        return [dict(r) for r in rows]
+
+    def claim_work(self, work_id: str, worker_id: str, now: datetime) -> dict[str, Any] | None:
+        """Take exclusive ownership of one due row, or return None.
+
+        The state transition is the claim. Two sweepers racing for the same row
+        both run this UPDATE, but only one changes a row, because the WHERE
+        clause still requires state='PENDING' inside an IMMEDIATE transaction.
+        Expiry is evaluated here too: work that is past its usefulness is
+        retired rather than performed late.
+        """
+        with self.tx() as conn:
+            row = conn.execute(
+                "SELECT * FROM scheduled_work WHERE work_id=?", (work_id,)
+            ).fetchone()
+            if row is None or row["state"] != "PENDING":
+                return None
+            if iso(now) >= row["expires_at"]:
+                conn.execute(
+                    "UPDATE scheduled_work SET state='EXPIRED', cancel_reason=?, updated_at=?"
+                    " WHERE work_id=? AND state='PENDING'",
+                    ("expired_before_run", iso(now), work_id),
+                )
+                return None
+            changed = conn.execute(
+                "UPDATE scheduled_work SET state='CLAIMED', claimed_by=?, claimed_at=?,"
+                " attempts=attempts+1, updated_at=? WHERE work_id=? AND state='PENDING'",
+                (worker_id, iso(now), iso(now), work_id),
+            ).rowcount
+            if not changed:
+                return None
+            fresh = conn.execute(
+                "SELECT * FROM scheduled_work WHERE work_id=?", (work_id,)
+            ).fetchone()
+        return dict(fresh) if fresh else None
+
+    def finish_work(self, work_id: str, state: str, reason: str = "") -> None:
+        with self.tx() as conn:
+            conn.execute(
+                "UPDATE scheduled_work SET state=?, cancel_reason=COALESCE(NULLIF(?,''),"
+                " cancel_reason), updated_at=? WHERE work_id=?",
+                (state, reason, iso(now_utc()), work_id),
+            )
+
+    def release_work(self, work_id: str) -> None:
+        """Put a claimed row back. Used when a sweeper dies mid-flight: the
+        attempt is already counted, so this cannot loop forever unnoticed."""
+        with self.tx() as conn:
+            conn.execute(
+                "UPDATE scheduled_work SET state='PENDING', claimed_by=NULL, updated_at=?"
+                " WHERE work_id=? AND state='CLAIMED'",
+                (iso(now_utc()), work_id),
+            )
+
+    def cancel_work_for_task(
+        self, task_id: str, reason: str, *, kind: str | None = None
+    ) -> int:
+        """Cancel outstanding work for a task. Returns how many rows were cancelled.
+
+        Called when the sender replies, when the task completes, and when the
+        task is cancelled. Cancelling is *always* safe: the worst case is a
+        follow-up that is never sent, which is far better than one sent after
+        the conversation moved on.
+        """
+        with self.tx() as conn:
+            cur = conn.execute(
+                "UPDATE scheduled_work SET state='CANCELLED', cancel_reason=?, updated_at=?"
+                " WHERE task_id=? AND state IN ('PENDING','CLAIMED')"
+                + (" AND kind=?" if kind else ""),
+                (reason, iso(now_utc()), task_id, kind) if kind
+                else (reason, iso(now_utc()), task_id),
+            )
+            return int(cur.rowcount)
+
+    def work_for_task(self, task_id: str) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM scheduled_work WHERE task_id=? ORDER BY created_at",
+                (task_id,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def stale_claimed_work(self, now: datetime, older_than_minutes: int = 15) -> list[dict]:
+        """Rows claimed by a worker that then disappeared. The claim is not a
+        lease we can trust forever, so the sweeper reclaims them."""
+        cutoff = iso(now - timedelta(minutes=older_than_minutes))
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM scheduled_work WHERE state='CLAIMED' AND claimed_at < ?",
+                (cutoff,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
 
 
     def open_dependent_actions(self, task_id: str) -> list[LedgerEntry]:

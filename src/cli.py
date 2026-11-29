@@ -15,13 +15,17 @@ import argparse
 import json
 import shutil
 import sys
+from datetime import datetime, timedelta, timezone
+
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from src.agent.app import build_app  # noqa: E402
 from src.agent.config import load_config  # noqa: E402
+from src.agent.followup import FollowUpSweeper  # noqa: E402
 from src.agent.graph import new_event  # noqa: E402
+
 
 ROUTINE_BODY = """Hi,
 
@@ -240,7 +244,76 @@ def cmd_demo_kill(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_demo_followup(args: argparse.Namespace) -> int:
+    """The silence case, end to end, without waiting a day.
+
+    A real model handles the first turn and the agent offers times. Then nobody
+    replies. Rather than sleeping, we ask the sweeper what it would do at three
+    different moments: an hour later (nothing), a day later (one nudge), and
+    immediately afterwards (still nothing, because one is the limit).
+
+    The sender's reply is never delivered here on purpose — this demo exists to
+    show the branch that no inbox test can reach by itself.
+    """
+    app = build_app(echo_traces=True)
+    policy = app.config.policy
+    sender = policy.allowed_recipients[0]
+    thread_id = args.thread or "thread-followup-1"
+
+    msg = app.sandbox.deliver_inbound(
+        account_id=policy.account_id,
+        thread_id=thread_id,
+        sender=sender,
+        subject="Intro call",
+        body=SCHEDULE_ASK,
+        sender_authenticated=True,
+    )
+    state = app.run_event(
+        new_event(
+            account_id=policy.account_id,
+            thread_id=thread_id,
+            message_id=msg["message_id"],
+            sender=sender,
+            subject=msg["subject"],
+            body=msg["body"],
+        )
+    )
+    print(app.status(state))
+
+    pending = [
+        w for w in app.store.work_for_task(state["task_id"]) if w["state"] == "PENDING"
+    ]
+    if not pending:
+        print("\nno follow-up was scheduled (the task is not waiting on anyone)")
+        app.close()
+        return 1
+    work = pending[0]
+    due = datetime.fromisoformat(work["due_at"])
+    print(f"\nfollow-up scheduled: {work['work_id']} due at {work['due_at']}")
+
+    sweeper = FollowUpSweeper(app.store, app.config, app.adapters, app.tracer, app.stop)
+    for label, moment in (
+        ("one hour later", due - timedelta(hours=23)),
+        ("after the due time", due + timedelta(minutes=1)),
+        ("and again, right after", due + timedelta(minutes=2)),
+    ):
+        report = sweeper.sweep(now=moment)
+        print(f"\nsweep {label} ({moment.isoformat()}): "
+              f"examined={report.examined} sent={report.sent} "
+              f"suppressed={report.suppressed} expired={report.expired}")
+
+    outbound = app.sandbox.outbound_messages(policy.account_id, thread_id)
+    print(f"\noutbound messages in this thread: {len(outbound)}")
+    for m in outbound:
+        print(f"--- subject={m['subject']}")
+        print(m["body"])
+    print(f"\ntrace file: {app.config.trace_path}")
+    app.close()
+    return 0
+
+
 def cmd_recover(_args: argparse.Namespace) -> int:
+
     """Reconcile leftovers from interrupted runs (no blind resends)."""
     app = build_app(echo_traces=True, watch_stop_file=False)
     report = app.recover()
@@ -251,7 +324,27 @@ def cmd_recover(_args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_sweep(args: argparse.Namespace) -> int:
+    """Run one follow-up pass.
+
+    There is no daemon on purpose. A sweep is an ordinary, idempotent command
+    that can be run by cron, by hand, or twice at once; the durable claim in
+    the store decides who does the work. `--at` lets an operator (or a demo)
+    ask "what would you do at this moment?" without waiting a day for it.
+    """
+    app = build_app(echo_traces=True, watch_stop_file=False)
+    moment = datetime.fromisoformat(args.at) if args.at else None
+    if moment is not None and moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    sweeper = FollowUpSweeper(app.store, app.config, app.adapters, app.tracer, app.stop)
+    report = sweeper.sweep(now=moment)
+    print(json.dumps(report.as_dict(), indent=2, default=str))
+    app.close()
+    return 0
+
+
 def cmd_kill(args: argparse.Namespace) -> int:
+
 
     cfg = load_config()
 
@@ -336,8 +429,22 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--after", type=float, default=0.5, help="kill after N seconds")
     p.set_defaults(func=cmd_demo_kill)
 
+    p = sub.add_parser("demo-followup", help="nobody replies; one nudge, then silence")
+    p.add_argument("--thread", default=None)
+    p.set_defaults(func=cmd_demo_followup)
+
     p = sub.add_parser("recover", help="reconcile leftovers from interrupted runs")
     p.set_defaults(func=cmd_recover)
+
+
+    p = sub.add_parser("sweep", help="run one follow-up pass (safe to run repeatedly)")
+    p.add_argument(
+        "--at",
+        default=None,
+        help="evaluate as if it were this ISO instant (UTC if no offset given)",
+    )
+    p.set_defaults(func=cmd_sweep)
+
 
     p = sub.add_parser("kill", help="engage the kill switch")
 

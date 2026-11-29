@@ -18,7 +18,9 @@ from typing import Any, Literal
 from langgraph.graph import END, StateGraph
 
 from .config import RuntimeConfig
+from .followup import cancel_followups, schedule_followup
 from .llm import SchemaViolation, StructuredModel
+
 from .policy import (
     PolicyDecision,
     check_send_reply,
@@ -840,13 +842,45 @@ def build_graph(rt: Runtime):
         next_wake = None
         if status in ("WAITING_FOR_REPLY", "NEEDS_CLARIFICATION"):
             next_wake = iso(now_utc() + timedelta(hours=policy.followup_after_hours))
+
         # A booking without its confirmation is never reported as COMPLETED:
         # the external world holds an event the sender has not been told about.
         if status == "COMPLETED" and task_id and store.open_dependent_actions(task_id):
             status = "AWAITING_CONFIRMATION"
             tracer.emit("guardrail.completion_withheld", task_id=task_id)
 
+        # ---- durable follow-up bookkeeping -------------------------------
+        # Two symmetrical decisions, both made here because this is the only
+        # node that knows the *final* status of the run.
+        #
+        # Any inbound message from the other party ends the waiting, whatever
+        # else the run concluded — so cancellation comes first and is
+        # unconditional. A nudge that crosses with a reply is the single most
+        # visible way this feature can embarrass its owner.
+        if task_id and state.get("latest_message_id"):
+            cancel_followups(store, task_id, f"inbound_message:{status}", tracer)
+
+        # Scheduling a new one is the narrow case: we spoke, and now it is
+        # genuinely their turn. The row is written now, while we know the task
+        # version; everything else is re-checked a day later.
+        if task_id and status in ("WAITING_FOR_REPLY", "NEEDS_CLARIFICATION"):
+            recipient = (state.get("proposed_action") or {}).get("recipient") or (
+                state.get("event") or {}
+            ).get("sender", "")
+            schedule_followup(
+                store=store,
+                cfg=cfg,
+                task_id=task_id,
+                thread_id=state.get("thread_id", ""),
+                recipient=recipient,
+                task_version=int(state.get("task_version") or 0),
+                status=status,
+                now=now_utc(),
+                tracer=tracer,
+            )
+
         if task_id:
+
             store.update_task(
                 task_id,
                 status=status,

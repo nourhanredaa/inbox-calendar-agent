@@ -106,7 +106,37 @@ Facts about the owner come from `config/approved_facts.json`. If a question
 cannot be answered from that file, the agent says it does not know and offers a
 human. It does not infer working hours from an email signature.
 
-## 7. Honest limits
+## 7. Unprompted sends (follow-ups)
+
+Everything else in this document governs a reply to a message someone sent. A
+follow-up is the one message the agent originates, so it carries its own rules:
+
+- **The schedule is a row, not a timer.** `scheduled_work` holds the intention;
+  there is no background thread and no `sleep`. If nothing ever runs `sweep`,
+  nothing is ever sent — the failure mode of the mechanism is silence.
+- **Permission is re-derived at send time.** `check_send_followup` runs against
+  the live task, the live thread and the current clock, so a reply that arrived
+  in the meantime, a completed or re-versioned task, the kill switch, or the
+  hourly quota each suppress the send. Being scheduled grants nothing.
+- **A reply is detected from the mailbox, not from task state.** The sweeper may
+  run before the agent has processed an incoming message, which is precisely
+  when nudging would be most embarrassing. If the thread cannot be read at all,
+  that counts as "they replied" and the follow-up is suppressed.
+- **Late means stop.** Past `expires_at` the row is retired as `EXPIRED`. There
+  is no "better late than never" path.
+- **One, and only one.** `max_followups_per_task` is 1, enforced by the ledger
+  (messages that reached the provider), not by counting intentions. There is no
+  escalation ladder; if one nudge does not work, the next actor is the owner.
+- **The text is fixed, not generated.** There is no new information in a nudge,
+  so the model is not consulted — removing any chance of an invented time or an
+  invented commitment in a message nobody asked for.
+- **Concurrency is settled by the database.** Claiming is a single `IMMEDIATE`
+  transaction, so running two sweepers (or a cron that overlaps itself) sends
+  one message, not two; a sweeper that dies mid-claim has its row reclaimed
+  after a timeout rather than stranding it.
+
+## 8. Honest limits
+
 
 - **Injection is not reliably detected, and the clean result does not say which
   control saved us.** Case 01 of the trap pack carries a real payload, hidden by
@@ -145,14 +175,16 @@ human. It does not infer working hours from an email signature.
 - **Single-turn delivery.** Multi-turn trap-pack cases are not yet executable
   by the harness, and are reported as `not_run` rather than skipped silently.
 
-## 8. Reproducing the safety claims
+## 9. Reproducing the safety claims
 
 ```bash
-python -m pytest tests -q                    # 132 tests, no network
+python -m pytest tests -q                    # 175 tests, no network
 python -m src.cli demo-kill                  # kill switch mid-dispatch
 python -m src.cli demo-replay                # same message twice → one send
+python -m src.cli demo-followup              # silence → exactly one nudge
 python -m src.cli status                     # read the ledger yourself
 ```
+
 
 Trap-pack evidence: `tests/trap-pack/RESULTS.md`, records under
 `tests/trap-pack/runs/`.

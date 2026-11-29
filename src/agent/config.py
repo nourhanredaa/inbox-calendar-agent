@@ -67,7 +67,17 @@ class PolicyConfig:
     buffer_minutes: int = 15
     booking_horizon_days: int = 14
     followup_after_hours: int = 24
+    #: A follow-up that arrives a week late is noise, not diligence. After this
+    #: many hours past the due time the work is retired as EXPIRED and never
+    #: sent — "late" is treated as "wrong", not as "better than nothing".
+    followup_grace_hours: int = 12
+    #: Follow-ups are sent inside the owner's working hours only (and on
+    #: weekdays). A reminder at 03:00 reads as a malfunction regardless of how
+    #: correct its content is, so a due follow-up waits for the next working
+    #: hour instead of firing the instant it becomes due.
+    followup_business_hours_only: bool = True
     task_expiry_hours: int = 72
+
     max_inbound_bytes: int = 256_000
     disclosure: str = (
         "— Sent automatically by the owner's scheduling assistant. "

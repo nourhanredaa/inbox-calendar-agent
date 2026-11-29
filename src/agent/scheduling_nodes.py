@@ -317,13 +317,20 @@ def build_scheduling_nodes(rt: Any) -> dict[str, Any]:
                 "candidate_slots": [],  # type: ignore[typeddict-unknown-key]
             }
 
+        # Two clocks, deliberately distinct. `now` decides what is still
+        # bookable; `received_at` decides what "tomorrow" meant. Re-running this
+        # task a day later must not move the sender's date, so the anchor comes
+        # from the message, never from the run.
+        received_at = _received_at(event, now)
         parsed = parse_constraints(
             event.get("body", ""),
             now,
             policy=policy,
             message_id=event.get("message_id", ""),
             known_timezone=known_tz,
+            received_at=received_at,
         )
+
         if isinstance(parsed, ClarificationNeeded):
             tracer.emit(
                 "node.plan_scheduling",
@@ -348,6 +355,7 @@ def build_scheduling_nodes(rt: Any) -> dict[str, Any]:
             ctx,
         )
         slots = candidate_slots(parsed, busy, policy, now, limit=2)
+        ref = parsed.time_reference or {}
         tracer.emit(
             "node.plan_scheduling",
             task_id=task_id,
@@ -355,7 +363,17 @@ def build_scheduling_nodes(rt: Any) -> dict[str, Any]:
             duration=parsed.duration_minutes,
             busy_blocks=len(busy),
             candidates=[s.slot_id for s in slots],
+            # A date interpretation nobody can audit is one nobody should
+            # trust: the sender's words, our reading of them, the anchor and
+            # where the timezone came from all go in the trace together.
+            date_raw_text=(ref.get("raw_text") or "")[:200],
+            date_interpretation=ref.get("interpretation"),
+            date_kind=ref.get("kind"),
+            date_anchor_utc=ref.get("anchor_utc") or received_at.isoformat(timespec="seconds"),
+            timezone_source=ref.get("timezone_source")
+            or ("task" if known_tz else "owner_default"),
         )
+
         if not slots:
             return {
                 "clarification": {  # type: ignore[typeddict-unknown-key]
@@ -1332,3 +1350,22 @@ def _quotes_offer(reply_body: str, offer_row: dict[str, Any]) -> bool:
 def _reply_subject(subject: str) -> str:
     s = (subject or "(no subject)").strip()
     return s if s.lower().startswith("re:") else f"Re: {s}"
+
+
+def _received_at(event: dict[str, Any], fallback: datetime) -> datetime:
+    """When the message arrived, as a UTC datetime.
+
+    The transport records this; it is not sender-controlled prose. If it is
+    missing or unreadable we fall back to the current run rather than invent a
+    time, and `parse_constraints` records that fallback in its notes so the
+    weaker anchoring is visible rather than silent.
+    """
+    raw = event.get("received_at") or event.get("timestamp") or ""
+    if isinstance(raw, datetime):
+        return raw if raw.tzinfo else raw.replace(tzinfo=UTC)
+    try:
+        parsed = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return fallback
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+

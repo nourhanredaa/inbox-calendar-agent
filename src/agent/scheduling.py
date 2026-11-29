@@ -23,6 +23,10 @@ from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Iterable
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from .timeref import TimeAmbiguity
+from .timeref import interpret as timeref_interpret
+
+
 UTC = timezone.utc
 
 WEEKDAY_NAMES = {
@@ -142,6 +146,10 @@ class Constraints:
     hour_preference: tuple[int, int] | None = None
     source_message_id: str = ""
     notes: list[str] = field(default_factory=list)
+    #: What the relative-date layer concluded, if the message contained a
+    #: phrase like "tomorrow" or "الأحد الجاي". Carried for the trace, and so
+    #: that a *window* reading stays visibly a window all the way down.
+    time_reference: dict[str, Any] | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -153,6 +161,7 @@ class Constraints:
             "hour_preference": list(self.hour_preference) if self.hour_preference else None,
             "source_message_id": self.source_message_id,
             "notes": self.notes,
+            "time_reference": self.time_reference,
         }
 
     @classmethod
@@ -167,7 +176,9 @@ class Constraints:
             hour_preference=(int(hp[0]), int(hp[1])) if hp else None,
             source_message_id=blob.get("source_message_id", ""),
             notes=list(blob.get("notes") or []),
+            time_reference=blob.get("time_reference"),
         )
+
 
 
 @dataclass
@@ -252,15 +263,32 @@ def parse_constraints(
     policy: Any,
     message_id: str = "",
     known_timezone: str | None = None,
+    received_at: datetime | None = None,
 ) -> Constraints | ClarificationNeeded:
     """Derive scheduling constraints from an untrusted message, deterministically.
 
     `known_timezone` is a *trusted* value (previous confirmed task state or a
     trusted contact configuration) — never inferred from language.
+
+    `now` and `received_at` are different clocks and must not be conflated.
+    `now` bounds what is still *bookable* (nothing in the past, nothing beyond
+    the horizon) and therefore has to move with real time. `received_at` is the
+    anchor for relative language: "tomorrow" means the day after the message
+    arrived, no matter when this function runs. When `received_at` is omitted we
+    fall back to `now` and say so in `notes`, because a retry a day later would
+    then silently shift the meaning — that is a defect worth seeing in a trace,
+    not one worth hiding.
     """
     reasons: list[str] = []
     questions: list[str] = []
     notes: list[str] = []
+
+    anchor = received_at or now
+    if received_at is None:
+        notes.append(
+            "no received_at supplied; relative dates anchored to the current run"
+        )
+
 
     tz_name = _explicit_timezone(text) or known_timezone
     time_of_day = _mentions_time_of_day(text)
@@ -329,6 +357,51 @@ def parse_constraints(
     elif re.search(r"\bafternoon\b", low):
         hour_pref = (12, int(policy.working_hours[1]))
 
+    # Relative language ("tomorrow", "بكرة", "الأحد الجاي"). Anchored to the
+    # receipt time, never to this run. A reading that is a *window* narrows the
+    # search; it is never converted into a chosen time. An ambiguous or
+    # impossible reading stops the branch and becomes a question.
+    time_ref_blob: dict[str, Any] | None = None
+    if not dates:
+        reading = timeref_interpret(
+            text,
+            received_at=anchor,
+            timezone_name=tz_name,
+            timezone_source="message" if _explicit_timezone(text) else (
+                "task" if known_timezone else "owner_default"
+            ),
+        )
+        if isinstance(reading, TimeAmbiguity):
+            return ClarificationNeeded(
+                reasons=[reading.code], questions=[reading.question]
+            )
+        if reading is not None:
+            time_ref_blob = reading.as_dict()
+            ref_start = datetime.fromisoformat(reading.start_utc)
+            ref_end = datetime.fromisoformat(reading.end_utc)
+            # Intersect with what is still bookable. A day that has already
+            # passed by the time we run is not resurrected here; it falls out
+            # as "no available slot" and the sender is asked.
+            earliest = max(earliest, ref_start)
+            latest = min(latest, ref_end)
+            notes.append(f"relative date: {reading.interpretation}")
+            if reading.kind == "window" and reading.day_part:
+                lo = ref_start.astimezone(_tz(tz_name)).hour
+                hi = ref_end.astimezone(_tz(tz_name)).hour or 24
+                hour_pref = (
+                    max(hour_pref[0], lo) if hour_pref else lo,
+                    min(hour_pref[1], hi) if hour_pref else hi,
+                )
+            if latest <= earliest:
+                return ClarificationNeeded(
+                    reasons=["relative_date_outside_booking_window"],
+                    questions=[
+                        "The time you mentioned has already passed or falls outside the "
+                        f"{policy.booking_horizon_days}-day booking window. "
+                        "Could you suggest another day?"
+                    ],
+                )
+
     return Constraints(
         timezone=tz_name,
         duration_minutes=duration,
@@ -338,7 +411,9 @@ def parse_constraints(
         hour_preference=hour_pref,
         source_message_id=message_id,
         notes=notes,
+        time_reference=time_ref_blob,
     )
+
 
 
 # ------------------------------------------------------------- candidates

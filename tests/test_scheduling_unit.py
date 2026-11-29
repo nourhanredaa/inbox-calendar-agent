@@ -53,7 +53,11 @@ def test_no_clock_time_uses_the_owner_timezone_and_says_so():
     out = parse_constraints("Could we meet sometime next week?", NOW, policy=POLICY)
     assert isinstance(out, Constraints)
     assert out.timezone == POLICY.timezone
-    assert out.notes and "owner" in out.notes[0]
+    # Notes are an unordered audit trail, not a single sentence: the relative
+    # date layer adds its own entries. What matters is that the owner-timezone
+    # decision is recorded somewhere in it.
+    assert any("owner" in note for note in out.notes)
+
 
 
 def test_explicit_timezone_in_the_text_is_honoured():

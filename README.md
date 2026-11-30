@@ -206,35 +206,51 @@ check_send_followup   re-evaluated now, against the live task and thread
 "A reply beats a pending nudge" is easy to claim and easy to get subtly wrong,
 so here is exactly what is guaranteed and where the guarantee stops.
 
-**What is guaranteed.** If the agent has *accepted* an inbound reply for a
-task, no follow-up for that task is dispatched afterwards. Acceptance happens
-in `load_task`, the moment the message passes the duplicate checks — before the
+**The guarantee, in one sentence.** *Within a single process, if the
+cancellation of a follow-up is recorded before that follow-up moves to
+`IN_FLIGHT` under the task lock, it will not be sent. After that transition it
+may still be sent, even if the reply arrives immediately before the provider
+call. An uncertain outcome is recorded as `UNKNOWN` and is never retried
+automatically.*
+
+Everything below only elaborates that sentence; where the two disagree, the
+sentence is the claim.
+
+**Why the boundary is `IN_FLIGHT` and not "the reply arrived".** Cancellation
+happens the moment an inbound message is accepted in `load_task` — before the
 model is consulted, so the whole LLM round trip is inside the protected region
-rather than beside it. Withdrawal and the sweeper's final pre-dispatch check
-are serialized against each other by a per-task lock (`Store.task_gate`), so
-the pair "re-read the row, then commit to sending" cannot interleave with
-"cancel the row". Whichever happens first, the other one sees it.
+rather than beside it. The sweeper's final re-read of its own row and its
+`IN_FLIGHT` transition are taken together under the same per-task lock
+(`Store.task_gate`) that cancellation takes, so "cancel the row" and "re-read,
+then commit to sending" cannot interleave: whichever reaches the lock first,
+the other one sees the result.
 (`test_reply_landing_just_before_the_final_check_stops_the_nudge`)
 
 **Where it stops — three boundaries, all deliberate.**
 
-1. *Once the provider call has begun, the message is gone.* A reply that
-   arrives while the bytes are in flight does not unsend anything, and the
-   sweeper reports the nudge as **sent**, because it was. Pretending otherwise
-   would make the log disagree with the recipient's inbox.
+1. *Past `IN_FLIGHT`, the message is gone.* A reply that lands after the
+   transition — including one that lands a microsecond before the provider
+   call itself — does not unsend anything, and the sweeper reports the nudge
+   as **sent**, because it was. Pretending otherwise would make the log
+   disagree with the recipient's inbox.
    (`test_reply_landing_after_commit_is_reported_as_sent_not_hidden`)
 2. *The lock is never held across the network.* It covers a few SQLite
    statements and is released before the provider is touched, so a mail server
    that hangs for thirty seconds cannot block an inbound reply from being
-   recorded. The cost of that choice is boundary 1, and it is the right trade:
-   the alternative is an agent that stops hearing replies whenever the network
-   is slow. (`test_the_gate_is_not_held_across_the_provider_call`)
-3. *It is a single-process guarantee.* The lock lives in one interpreter.
-   Running two sweeper processes is still safe against double-sending — that
-   comes from the `claim_work` transaction, which is in the database — but a
-   reply recorded by process A microseconds before process B re-reads its row
-   may lose that race. **The supported deployment is one sweeper process**;
-   `src/cli.py sweep` is exactly that, and the cron line below runs one.
+   recorded. The cost of that choice is precisely boundary 1, and it is the
+   right trade: the alternative is an agent that stops hearing replies whenever
+   the network is slow. (`test_the_gate_is_not_held_across_the_provider_call`)
+3. *It holds within one process only.* The lock lives in one interpreter, so
+   the ordering above is claimed **only when the same process both records
+   inbound replies and runs the sweep**. Split them — replies handled by a
+   service, sweeps by a separate cron process — and the ordering guarantee no
+   longer applies between them, because nothing in the database orders a
+   cancellation against another process's in-memory decision to dispatch.
+   Double-sending remains impossible in that split (that comes from the
+   `claim_work` transaction), but a reply recorded by process A microseconds
+   before process B passes its gate may lose. **The supported deployment is
+   therefore one process that does both.**
+
 
 **And when the call itself breaks.** An exception from the send does not mean
 nothing was sent — a timeout can arrive after the provider accepted the
@@ -267,6 +283,17 @@ explicit clock instead. To run it for real, pick one:
 On macOS a `launchd` job with `StartInterval = 900` running the same command is
 the equivalent. Frequency is not load-bearing: a sweep that runs late simply
 sends late, and one that runs past the grace window retires the row instead.
+
+**Read the cron line with boundary 3 in mind.** A separate `sweep` process is
+perfectly safe in the sense that matters most — it cannot produce a second
+nudge, because claiming is a database transaction. What it does *not* carry is
+the ordering guarantee above: if inbound replies are being recorded by a
+different process, a reply accepted microseconds before this one passes its
+gate may not stop the send. Today that distinction is academic, since the only
+entry points are CLI commands in one process; it becomes real the moment a
+long-running intake service is added, and the honest configuration then is to
+run the sweep inside it rather than beside it.
+
 
 ### Why both a checkpointer and a ledger?
 

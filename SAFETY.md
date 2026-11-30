@@ -134,18 +134,29 @@ follow-up is the one message the agent originates, so it carries its own rules:
   transaction, so running two sweepers (or a cron that overlaps itself) sends
   one message, not two; a sweeper that dies mid-claim has its row reclaimed
   after a timeout rather than stranding it.
-- **A reply and a nudge cannot cross — within one process.** Withdrawal happens
-  the moment an inbound message is accepted in `load_task`, *before* the model
-  is consulted, so the LLM round trip is not a window. That withdrawal and the
-  sweeper's final pre-dispatch re-read take the same per-task lock
-  (`Store.task_gate`), so they cannot interleave. The lock is released before
-  the provider call: a hung mail server must never stop an inbound reply from
-  being recorded. Consequences, stated rather than implied — a reply arriving
-  *after* dispatch has begun does not unsend the message (it is reported as
-  sent, because it was), and because the lock is process-local, **the supported
-  deployment is a single sweeper process**. Two processes remain safe against
-  double-sending via `claim_work`, but not against this last-microsecond
-  ordering. Evidence: `tests/test_followup_race.py`.
+- **A reply and a nudge cannot cross — stated exactly.** *Within a single
+  process, if the cancellation of a follow-up is recorded before that follow-up
+  moves to `IN_FLIGHT` under the task lock, it will not be sent. After that
+  transition it may still be sent, even if the reply arrives immediately before
+  the provider call. An uncertain outcome is recorded as `UNKNOWN` and is never
+  retried automatically.*
+
+  The mechanics behind that sentence: cancellation happens the moment an
+  inbound message is accepted in `load_task`, *before* the model is consulted,
+  so the LLM round trip is not a window; and the sweeper's final re-read plus
+  its `IN_FLIGHT` transition are taken under the same per-task lock
+  (`Store.task_gate`) that cancellation takes, so the two cannot interleave.
+  The lock is released before the provider call, because a hung mail server
+  must never stop an inbound reply from being recorded — which is exactly why
+  the boundary sits at `IN_FLIGHT` rather than at the network call.
+
+  Because the lock is process-local, this ordering is claimed **only when the
+  same process both records inbound replies and runs the sweep**. Handling
+  replies in one process and sweeping from a separate cron process is still
+  safe against double-sending (that comes from the `claim_work` transaction in
+  the database) but is **outside this guarantee**, and must not be described as
+  covered by it. Evidence: `tests/test_followup_race.py`.
+
 - **An interrupted send is uncertain, not safe.** If the provider call raises,
   the agent does not conclude that nothing was sent — a timeout can arrive
   after the message was accepted. It records `UNKNOWN` and files a review item,

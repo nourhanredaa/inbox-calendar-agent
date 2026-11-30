@@ -46,6 +46,7 @@ from zoneinfo import ZoneInfo
 
 from .config import RuntimeConfig
 from .policy import check_send_followup
+from . import message_text
 from .store import LedgerState, Store, iso, now_utc
 from .tools import SandboxAdapters, ToolContext, payload_digest
 
@@ -670,12 +671,8 @@ class FollowUpSweeper:
         waiting" — so generating it would add a failure mode (hallucinated
         times, invented commitments) in exchange for nothing.
         """
-        return (
-            "Just checking in on the times I proposed earlier in this thread — "
-            "let me know if any of them still work, or tell me what suits you "
-            "better and I'll take it from there.\n\n"
-            f"{self.cfg.policy.disclosure}"
-        )
+        return message_text.followup(message_text.task_language(task), self.cfg.policy.disclosure)
+
 
 
 class _NullToken:

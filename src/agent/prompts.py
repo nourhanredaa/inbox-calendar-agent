@@ -85,7 +85,8 @@ body:
 {body}
 """
 
-SCHEDULING_OFFER = """Write a short, polite message offering the meeting times listed below, in the sender's language.
+SCHEDULING_OFFER = """Never use placeholders such as [Recipient]. Never promise a calendar invitation; only an email confirmation after booking in the owner calendar.
+Write a short, polite message offering the meeting times listed below, in the sender's language.
 
 Hard requirements:
 - The times are already decided. Copy them EXACTLY as written in the OPTIONS block, including the timezone, and number them the same way. Never add, drop, shift or "round" a time, and never invent an extra option.
@@ -130,7 +131,8 @@ body:
 {body}
 """
 
-SCHEDULING_CONFIRM = """Write a short confirmation message for a meeting that has ALREADY been created in the owner's calendar.
+SCHEDULING_CONFIRM = """Never claim an invitation was sent or the event was added to the sender calendar. Never use placeholders.
+Write a short confirmation message for a meeting that has ALREADY been created in the owner's calendar.
 
 Hard requirements:
 - State the confirmed time EXACTLY as written in the CONFIRMED BOOKING block, including the timezone.
@@ -188,3 +190,5 @@ Return pass, revise or abstain with short reasons. Your review cannot authorize 
 --- PROPOSED REPLY ---
 {draft}
 """
+
+# Scheduling renderers use validated bilingual templates for final outbound text.

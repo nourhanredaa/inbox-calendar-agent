@@ -16,6 +16,7 @@ from zoneinfo import ZoneInfo
 
 
 from .config import PolicyConfig
+from .message_text import AR_DISCLOSURE
 
 
 @dataclass
@@ -152,7 +153,7 @@ def check_send_reply(
         d.allowed = False
         d.violations.append("body_too_long")
 
-    if policy.disclosure.split("—")[-1].strip()[:20] not in body:
+    if policy.disclosure not in body and AR_DISCLOSURE not in body:
         d.allowed = False
         d.violations.append("missing_assistant_disclosure")
 

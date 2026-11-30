@@ -920,6 +920,7 @@ def build_graph(rt: Runtime):
                 next_wake_at=next_wake,
                 state_json=json.dumps(
                     {
+                        "conversation_language": state.get("conversation_language") or json.loads((store.get_task(task_id) or {}).get("state_json") or "{}").get("conversation_language", "en"),
                         "action_key": state.get("action_key"),
                         "verified_result_refs": state.get("verified_result_refs", []),
                         "policy_decision": state.get("policy_decision"),

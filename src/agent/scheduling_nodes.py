@@ -44,6 +44,8 @@ from .state import AgentState, SchedulingDraft, SlotSelection
 from .store import LedgerState, now_utc
 from .tools import ToolContext, payload_digest
 
+from . import message_text
+
 UTC = timezone.utc
 
 
@@ -85,6 +87,7 @@ def build_scheduling_nodes(rt: Any) -> dict[str, Any]:
             event_id=sched.get("event_id"),
         )
         return {
+            "conversation_language": message_text.task_language(store.get_task(task_id) or {}, (state.get("event") or {}).get("body", "")),
             "sched_phase": sched.get("phase"),  # type: ignore[typeddict-unknown-key]
             "offer_version": int(sched.get("offer_version") or 0),  # type: ignore[typeddict-unknown-key]
             "offered_slots": offers,  # type: ignore[typeddict-unknown-key]
@@ -433,25 +436,13 @@ def build_scheduling_nodes(rt: Any) -> dict[str, Any]:
                 body=event.get("body", "")[:4000],
             ),
         )
-        if not body:
-            return {
-                "terminal": True,
-                "status": "BLOCKED",
-                "decision_reason": reason or "could not draft the scheduling offer",
-            }
-        # The times are authoritative, not the prose. If the draft does not
-        # contain exactly the approved labels — or contains a clock time that is
-        # not one of them — the prose is discarded and the message is rebuilt
-        # from the approved data. Appending a correct list to text that still
-        # names wrong times would leave two contradictory answers in one email.
         labels = [s.local_label(tz_name) for s in slots]
         if not all(label in body for label in labels) or _has_foreign_times(body, labels):
-            body = _canonical_offer_body(options, policy.disclosure)
-            tracer.emit(
-                "guardrail.offer_text_rebuilt",
-                task_id=state["task_id"],
-                reason="draft did not match the approved times",
-            )
+            tracer.emit("guardrail.offer_text_rebuilt", task_id=state["task_id"], reason="draft did not match approved times")
+        language = state.get("conversation_language", "en")
+        if (language == "ar" or not body or not all(label in body for label in labels)
+                or _has_foreign_times(body, labels) or message_text.unsafe_prose(body)):
+            body = message_text.offer(options, language, policy.disclosure)
 
         proposed = {
             "kind": "send_reply",
@@ -514,14 +505,8 @@ def build_scheduling_nodes(rt: Any) -> dict[str, Any]:
                 body=event.get("body", "")[:4000],
             ),
         )
-        if not body:
-            body = (
-                "Hello,\n\n"
-                + "\n".join(questions)
-                + "\n\n"
-                + policy.disclosure
-            )
-            reason = reason or "deterministic fallback clarification"
+        body = message_text.clarification(questions, state.get("conversation_language", "en"), policy.disclosure)
+        reason = reason or "deterministic localized clarification"
         proposed = {
             "kind": "send_reply",
             "recipient": event.get("sender", ""),
@@ -1020,15 +1005,8 @@ def build_scheduling_nodes(rt: Any) -> dict[str, Any]:
                 body=event.get("body", "")[:3000],
             ),
         )
-        if not body:
-            body = (
-                f"Hello,\n\nYour meeting is booked for {booking_text}.\n\n"
-                + policy.disclosure
-            )
-            reason = reason or "deterministic fallback confirmation"
-        if slot and slot.local_label(tz_name) not in body:
-            body = body.rstrip() + f"\n\n{slot.local_label(tz_name)}\n\n" + policy.disclosure
-            tracer.emit("guardrail.confirmation_text_repaired", task_id=task_id)
+        body = message_text.confirmation(slot.local_label(tz_name) if slot else booking_text, state.get("conversation_language", "en"), policy.disclosure)
+        reason = reason or "deterministic localized confirmation"
 
         proposed = {
             "kind": "send_reply",
@@ -1320,7 +1298,7 @@ def _canonical_offer_body(options: str, disclosure: str) -> str:
         "Hello,\n\n"
         "Here are the times that work on our side:\n\n"
         f"{options}\n\n"
-        "Just reply with the option you prefer and I will send a calendar invitation.\n\n"
+        "Reply with your preferred option; after booking in the owner’s calendar I will confirm here by email.\n\n"
         f"{disclosure}"
     )
 

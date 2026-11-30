@@ -174,6 +174,7 @@ class AgentState(TypedDict, total=False):
     latest_message_id: str
     processed_message_ids: list[str]
 
+    conversation_language: str
     objective: str
     triage: str
     intent: str

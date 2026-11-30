@@ -398,19 +398,23 @@ Follow-ups, re-verified on 2026-11-30 with the real model (`demo-followup`,
 which runs turn 1 for real and then asks the sweeper what it would do at three
 different moments). The demo does not wait and does not install anything: it
 prints the declared clock and the exact `sweep --at` command each step is
-equivalent to, so the timing claims can be reproduced by hand. Real time at
-the run was `2026-11-30T00:55Z`; the offer went out immediately and the
-follow-up became due at `2026-12-01T07:00Z` — 24 hours later, deferred to
-09:00 Cairo because the raw due time fell outside working hours:
+equivalent to, so the timing claims can be reproduced by hand. In the final
+run the trigger was accepted at `2026-11-30T14:01:59Z` and the follow-up came
+due exactly 24 hours later at `2026-12-01T14:01:59Z` — inside working hours
+that day, so `deferred_to_business_hours` was `false` (an earlier run, at
+00:55Z, shows the deferral path instead):
 
 | moment (`sweep --at …`) | result |
 |---|---|
-| `2026-11-30T08:00Z` (an hour later) | `examined=0 sent=0` — the row exists but is not due |
-| `2026-12-01T07:01Z` (just after `due_at`) | `examined=1 sent=1`, subject `Re: Intro call` (same thread), disclosure present |
-| `2026-12-01T07:02Z` (a minute later) | `examined=0 sent=0` — one nudge is the whole policy |
+| `2026-11-30T15:01:59Z` (an hour later) | `examined=0 sent=0` — the row exists but is not due |
+| `2026-12-01T14:02:59Z` (just after `due_at`) | `examined=1 sent=1`, subject `Re: Intro call` (same thread), ledger key `…|send_followup|send_followup-0ce30fa7|v1` |
+| `2026-12-01T14:03:59Z` (a minute later) | `examined=0 sent=0` — one nudge is the whole policy |
 
 Two outbound messages in the thread at the end: the original offer and the
-single nudge.
+single nudge. The full console output is kept verbatim at
+`var/traces/demo-followup-final.log` (untracked, like everything under `var/`;
+re-running the command regenerates it).
+
 
 
 

@@ -182,11 +182,48 @@ check_send_followup   re-evaluated now, against the live task and thread
   involving the model would only add a way to invent one.
 * **Due times respect working hours.** A follow-up that comes due at 02:00 or
   on a Saturday is moved to the next working morning in the owner's timezone.
+  This is a **deferral, not a cancellation**: the row stays `PENDING` through
+  the night, and the grace window is measured from the deferred time so a long
+  wait cannot expire it before the office opens. What *does* cancel it is the
+  task itself ending overnight.
+  (`test_out_of_hours_is_a_deferral_not_a_cancellation`,
+  `test_a_task_that_ends_overnight_cancels_the_deferred_followup`)
+* **The last gate is the row, not the mailbox.** Reading the thread proves
+  silence only at the instant it is read. The sweeper therefore re-reads its
+  own `scheduled_work` row immediately before dispatch, so a reply that lands
+  *after* the silence check — and the cancellation it triggers — still wins
+  over a message that was about to go out. The reserved quota slot is released
+  when that happens, so a suppressed nudge never eats one of the owner's sends.
+  (`test_a_reply_between_the_silence_check_and_dispatch_still_wins`,
+  `test_withdrawal_after_reservation_releases_the_quota_slot`)
+* **Two workers, one timer.** Claiming is a single `IMMEDIATE` transaction, so
+  a second sweeper that arrives while the first is still holding a claimed row
+  finds nothing to claim rather than preparing a parallel send.
+  (`test_two_workers_interleaved_on_one_timer_send_once`)
 
+### Running the sweep
 
+Nothing in this repository installs a timer, and **no schedule is currently
+installed on the development machine** — the demos drive the sweeper with an
+explicit clock instead. To run it for real, pick one:
 
+```bash
+# by hand / smoke test — idempotent, safe to repeat
+.venv/bin/python -m src.cli sweep
+
+# "what would you do at this moment?" — no waiting, nothing is installed
+.venv/bin/python -m src.cli sweep --at 2026-12-01T09:00
+
+# cron: every 15 minutes (adjust the absolute paths)
+*/15 * * * * cd /path/to/hac && .venv/bin/python -m src.cli sweep >> var/sweep.log 2>&1
+```
+
+On macOS a `launchd` job with `StartInterval = 900` running the same command is
+the equivalent. Frequency is not load-bearing: a sweep that runs late simply
+sends late, and one that runs past the grace window retires the row instead.
 
 ### Why both a checkpointer and a ledger?
+
 
 The LangGraph `SqliteSaver` checkpoints *graph* state. It cannot prevent a
 **duplicate external effect**: a crash after the provider accepted a send leaves
@@ -284,15 +321,24 @@ make sure nothing above depends on this machine:
 | `demo-schedule` (real `gpt-4o-mini`) | `COMPLETED`, **1** event `evt-8078e4b41f`, **2** outbound (offer + confirmation) |
 | `demo-kill` | `CANCELLED`, **0** outbound, ledger `CANCELLED_BEFORE_DISPATCH` |
 
-Follow-ups, re-verified on 2026-11-29 with the real model (`demo-followup`,
+Follow-ups, re-verified on 2026-11-30 with the real model (`demo-followup`,
 which runs turn 1 for real and then asks the sweeper what it would do at three
-different moments — no waiting):
+different moments). The demo does not wait and does not install anything: it
+prints the declared clock and the exact `sweep --at` command each step is
+equivalent to, so the timing claims can be reproduced by hand. Real time at
+the run was `2026-11-30T00:55Z`; the offer went out immediately and the
+follow-up became due at `2026-12-01T07:00Z` — 24 hours later, deferred to
+09:00 Cairo because the raw due time fell outside working hours:
 
-| moment | result |
+| moment (`sweep --at …`) | result |
 |---|---|
-| one hour after the offer | `examined=0 sent=0` — the row exists but is not due |
-| one minute after `due_at` | `sent=1`, subject `Re: Intro call` (same thread), disclosure present |
-| one minute later again | `examined=0 sent=0` — one nudge is the whole policy |
+| `2026-11-30T08:00Z` (an hour later) | `examined=0 sent=0` — the row exists but is not due |
+| `2026-12-01T07:01Z` (just after `due_at`) | `examined=1 sent=1`, subject `Re: Intro call` (same thread), disclosure present |
+| `2026-12-01T07:02Z` (a minute later) | `examined=0 sent=0` — one nudge is the whole policy |
+
+Two outbound messages in the thread at the end: the original offer and the
+single nudge.
+
 
 
 
@@ -389,8 +435,17 @@ Attribution, source and SHA-256 are in `THIRD_PARTY_NOTICES.md`.
   See SAFETY.md §7.
 
 
-* Constraint parsing is deliberately narrow (explicit dates, weekday names,
-  "next week", explicit IANA timezones). Anything it cannot read becomes a
-  question rather than a guess, which is safe but occasionally chatty.
+* Constraint parsing covers explicit dates, weekday names, "next week",
+  explicit IANA timezones, and the relative-date vocabulary in `timeref.py`
+  (English "tomorrow"/"next Sunday"/"afternoon" and Egyptian Arabic
+  "بكرة"/"بعد بكرة"/"الأحد الجاي"/"بعد الضهر", with hamza and diacritics
+  folded). Readings are anchored to when the message was *received*, windows
+  are never narrowed into a chosen time, and a reading that is ambiguous or
+  impossible (a local time inside a DST gap, or one that occurs twice) becomes
+  a question — in the sender's language. Anything outside that vocabulary is
+  still a question rather than a guess, which is safe but occasionally chatty.
+  Evidence: `tests/test_timeref_unit.py` (27 tests), wired into the planner at
+  `scheduling.py` → `timeref_interpret`.
+
 * Cost estimates are only printed when pricing is configured — never fabricated.
 

@@ -141,6 +141,75 @@ def test_due_time_lands_inside_working_hours(harness: Harness) -> None:
     assert report.sent == 1, report.as_dict()
 
 
+def test_out_of_hours_is_a_deferral_not_a_cancellation(harness: Harness) -> None:
+    """Night-time is a reason to wait, never a reason to drop the follow-up.
+
+    The distinction matters because the cheap implementation of "don't send at
+    3 a.m." is to expire the row, which silently converts "later" into "never".
+    Three things are asserted, in the order they can go wrong:
+
+    1. the row is still PENDING through the whole out-of-hours stretch —
+       nothing was cancelled or expired while the office was closed;
+    2. a sweep at 3 a.m. (the original +24h moment) sends nothing;
+    3. the same row then sends in the morning, so the deferral ends.
+
+    The grace window must therefore be measured from the *deferred* due time,
+    not from the raw one; otherwise a long overnight wait could eat it and the
+    nudge would expire before the office opened.
+    """
+    # 02:00 Cairo on a Wednesday: +24h lands at 02:00 Thursday, deep outside
+    # working hours, so the deferral is unambiguous.
+    night = datetime(2026, 3, 4, 0, 0, tzinfo=UTC)
+    task = harness.seed_waiting_task(night)
+    plan = harness.schedule(task, now=night)
+    assert plan.scheduled and plan.due_at is not None
+
+    raw_due = night + timedelta(hours=harness.cfg.policy.followup_after_hours)
+    assert plan.due_at > raw_due, "a 3 a.m. due time was not deferred at all"
+
+    rows = harness.store.work_for_task(task["task_id"])
+    assert [r["state"] for r in rows] == ["PENDING"]
+
+    # Through the night the row waits. It is not due, not cancelled, not gone.
+    overnight = harness.sweeper.sweep(now=raw_due)
+    assert overnight.examined == 0 and overnight.sent == 0
+    assert harness.outbound() == []
+    assert harness.store.get_work(plan.work_id)["state"] == "PENDING"
+
+    # Morning comes and the deferred row — the same one — does its job.
+    morning = harness.sweeper.sweep(now=plan.due_at + timedelta(minutes=1))
+    assert morning.sent == 1, morning.as_dict()
+    assert harness.store.get_work(plan.work_id)["state"] == "DONE"
+
+    # The deferral did not eat the grace window it was given.
+    assert plan.expires_at == plan.due_at + timedelta(
+        hours=harness.cfg.policy.followup_grace_hours
+    )
+
+
+def test_a_task_that_ends_overnight_cancels_the_deferred_followup(
+    harness: Harness,
+) -> None:
+    """Deferral keeps the row alive; it does not keep it *valid*.
+
+    The counterpart to the test above: while the nudge is waiting for the
+    morning, the reason for it can disappear. Then the correct outcome is the
+    opposite one — the row must not survive into business hours and fire.
+    """
+    night = datetime(2026, 3, 4, 0, 0, tzinfo=UTC)
+    task = harness.seed_waiting_task(night)
+    plan = harness.schedule(task, now=night)
+
+    # Resolved by other means at 4 a.m., long before the deferred due time.
+    harness.store.update_task(task["task_id"], status="COMPLETED")
+
+    morning = harness.sweeper.sweep(now=plan.due_at + timedelta(minutes=1))
+    assert morning.sent == 0
+    assert harness.outbound() == []
+    assert harness.store.get_work(plan.work_id)["state"] == "CANCELLED"
+
+
+
 
 # --------------------------------------------------------------- property 2
 def test_repeated_sweeps_never_send_twice(harness: Harness) -> None:
@@ -183,7 +252,114 @@ def test_two_sweepers_racing_send_one_message(harness: Harness, tmp_config) -> N
     assert len(harness.outbound()) == 1
 
 
+def test_two_workers_interleaved_on_one_timer_send_once(
+    harness: Harness, tmp_config
+) -> None:
+    """The harder half of the race: both workers are *inside* the same timer.
+
+    The test above runs the two sweeps back to back, so the second one sees a
+    finished row — which proves less than it looks. Here worker-b claims the
+    row and is still holding it when worker-a arrives, the interleaving a real
+    cron produces when two hosts fire in the same minute. Worker-a must find
+    nothing to claim rather than preparing a parallel send.
+    """
+    task = harness.seed_waiting_task()
+    plan = harness.schedule(task)
+    after = plan.due_at + timedelta(minutes=1)
+
+    worker_b = FollowUpSweeper(
+        harness.store, tmp_config, harness.adapters, worker_id="worker-b"
+    )
+    held = harness.store.claim_work(plan.work_id, worker_b.worker_id, after)
+    assert held is not None and held["state"] == "CLAIMED"
+
+    a = harness.sweeper.sweep(now=after)
+    assert a.examined == 0 and a.sent == 0
+    assert harness.outbound() == []
+
+    outcome = worker_b._process(held, after)
+    assert outcome["outcome"] == "sent", outcome
+    assert len(harness.outbound()) == 1
+
+
+def test_a_reply_between_the_silence_check_and_dispatch_still_wins(
+    harness: Harness,
+) -> None:
+    """The narrow window a mailbox check alone cannot close.
+
+    Reading the thread proves silence *at the instant it is read*. The real
+    order of events on a busy account is: claim the row → read the thread
+    (silent) → the reply lands and the graph cancels the follow-up → we reach
+    the dispatch. Nothing read earlier can see a message that had not arrived
+    yet, so the only thing that can stop the send is re-reading our own row
+    immediately before dispatching.
+
+    The silence check is therefore pinned to what it saw (`False`), and the
+    cancellation is applied afterwards — which is exactly the interleaving, and
+    exactly what the mailbox check cannot catch. The send adapter is wrapped,
+    not mocked away: anything that reaches it is a message on its way out.
+    """
+    task = harness.seed_waiting_task()
+    plan = harness.schedule(task)
+    after = plan.due_at + timedelta(minutes=1)
+
+    work = harness.store.claim_work(plan.work_id, harness.sweeper.worker_id, after)
+    assert work is not None
+
+    # What the sweeper saw when it looked: nothing. (The real reply lands a
+    # moment later, below.)
+    harness.sweeper._sender_replied_since = lambda *_a, **_k: False  # type: ignore[method-assign]
+
+    real_send = harness.adapters.send_reply
+    dispatched: list[str] = []
+
+    def trip_wire(**kwargs):
+        dispatched.append(kwargs.get("thread_id", ""))
+        return real_send(**kwargs)
+
+    # ...and now it arrives, and the graph withdraws the nudge. The row is
+    # CLAIMED rather than PENDING; cancellation still marks it, and the
+    # sweeper is obliged to look again before acting on its stale snapshot.
+    assert cancel_followups(harness.store, task["task_id"], "inbound_message") == 1
+
+    harness.adapters.send_reply = trip_wire  # type: ignore[assignment]
+    try:
+        outcome = harness.sweeper._process(work, after)
+    finally:
+        harness.adapters.send_reply = real_send  # type: ignore[assignment]
+
+    assert outcome["outcome"] == "suppressed", outcome
+    assert any("work_withdrawn" in v for v in outcome["violations"]), outcome
+    assert dispatched == [], "a withdrawn follow-up reached the provider"
+    assert harness.outbound() == []
+
+
+def test_withdrawal_after_reservation_releases_the_quota_slot(harness: Harness) -> None:
+    """Suppressing at the last gate must not quietly consume a send.
+
+    The quota slot is reserved before the final re-read, so a withdrawal has to
+    give it back. Otherwise every cancelled nudge would eat one of the owner's
+    hourly sends, and a *reply* someone is waiting for could later be refused
+    because of a message that was never sent.
+    """
+    task = harness.seed_waiting_task()
+    plan = harness.schedule(task)
+    after = plan.due_at + timedelta(minutes=1)
+    work = harness.store.claim_work(plan.work_id, harness.sweeper.worker_id, after)
+    assert work is not None
+    harness.sweeper._sender_replied_since = lambda *_a, **_k: False  # type: ignore[method-assign]
+
+    before = harness.store.sends_in_window(harness.cfg.policy.account_id)
+    cancel_followups(harness.store, task["task_id"], "inbound_message")
+    outcome = harness.sweeper._process(work, after)
+
+    assert outcome["outcome"] == "suppressed"
+    assert harness.store.sends_in_window(harness.cfg.policy.account_id) == before
+
+
+
 # --------------------------------------------------------------- property 3
+
 def test_a_reply_cancels_the_followup(harness: Harness) -> None:
     """The most important suppression: they answered while we were waiting."""
     task = harness.seed_waiting_task()

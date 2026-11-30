@@ -25,6 +25,8 @@ from src.agent.app import build_app  # noqa: E402
 from src.agent.config import load_config  # noqa: E402
 from src.agent.followup import FollowUpSweeper  # noqa: E402
 from src.agent.graph import new_event  # noqa: E402
+from src.agent.store import now_utc  # noqa: E402
+
 
 
 ROUTINE_BODY = """Hi,
@@ -291,16 +293,28 @@ def cmd_demo_followup(args: argparse.Namespace) -> int:
     due = datetime.fromisoformat(work["due_at"])
     print(f"\nfollow-up scheduled: {work['work_id']} due at {work['due_at']}")
 
+    # The clock below is a *declared test clock*: each sweep is told what time
+    # to pretend it is. Nothing here waits, and nothing here is scheduled on
+    # this machine — `--at` is the same switch an operator would use to ask
+    # "what would you do at this moment?" before trusting a cron entry.
     sweeper = FollowUpSweeper(app.store, app.config, app.adapters, app.tracer, app.stop)
+    print(
+        "\nsimulated clock (no sleeping, nothing installed on this machine):\n"
+        f"  real time now ......... {now_utc().isoformat(timespec='seconds')}\n"
+        f"  follow-up becomes due . {work['due_at']}\n"
+        "  each sweep below is `sweep --at <moment>` with the moment shown"
+    )
     for label, moment in (
         ("one hour later", due - timedelta(hours=23)),
         ("after the due time", due + timedelta(minutes=1)),
         ("and again, right after", due + timedelta(minutes=2)),
     ):
         report = sweeper.sweep(now=moment)
-        print(f"\nsweep {label} ({moment.isoformat()}): "
-              f"examined={report.examined} sent={report.sent} "
+        print(f"\nsweep {label} — equivalent to:")
+        print(f"  python -m src.cli sweep --at {moment.isoformat()}")
+        print(f"  examined={report.examined} sent={report.sent} "
               f"suppressed={report.suppressed} expired={report.expired}")
+
 
     outbound = app.sandbox.outbound_messages(policy.account_id, thread_id)
     print(f"\noutbound messages in this thread: {len(outbound)}")

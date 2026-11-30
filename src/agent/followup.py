@@ -448,7 +448,34 @@ class FollowUpSweeper:
             return {"work_id": work["work_id"], "task_id": task_id, "outcome": "suppressed",
                     "violations": ["already_sent"]}
 
+        # LAST GATE. Everything above was decided from a snapshot taken when the
+        # row was claimed; between then and now the graph may have processed an
+        # inbound reply and called `cancel_followups`. That cancellation cannot
+        # stop a claimed row (the UPDATE only touches PENDING/CLAIMED states, and
+        # ours is already CLAIMED by us), so checking the mailbox alone would
+        # leave a real window: reply arrives → row cancelled → we send anyway.
+        #
+        # Re-reading our own row inside the same store closes it. If anything
+        # withdrew the work while we were preparing, the reservation is rolled
+        # back and nothing is dispatched. This is a cheap read, and it is the
+        # only thing standing between "they replied a second ago" and a nudge
+        # that crosses it in the post.
+        current = self.store.get_work(work["work_id"])
+        if current is None or current["state"] != "CLAIMED" or current["claimed_by"] != self.worker_id:
+            self.store.set_action_state(key, LedgerState.CANCELLED_BEFORE_DISPATCH)
+            reason = (current or {}).get("cancel_reason") or "work_withdrawn"
+            self._trace(
+                "followup.withdrawn_before_dispatch",
+                task_id=task_id,
+                work_id=work["work_id"],
+                state=(current or {}).get("state"),
+                reason=reason,
+            )
+            return {"work_id": work["work_id"], "task_id": task_id, "outcome": "suppressed",
+                    "violations": [f"work_withdrawn:{reason}"[:120]]}
+
         self.store.set_action_state(key, LedgerState.IN_FLIGHT)
+
         # The per-call deadline is a guard against a *hung provider*, so it is
         # measured on the real clock even when `moment` is a simulated one.
         # Deriving it from `moment` would make a test that asks "what would you

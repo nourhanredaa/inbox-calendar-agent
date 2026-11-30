@@ -1086,7 +1086,21 @@ class Store:
             )
             return int(cur.rowcount)
 
+    def get_work(self, work_id: str) -> dict[str, Any] | None:
+        """Read one scheduled-work row as it stands right now.
+
+        Used immediately before dispatch: the sweeper holds a snapshot taken at
+        claim time, and a reply processed in the meantime may have withdrawn the
+        row. Re-reading is how "cancelled a second ago" beats "about to send".
+        """
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM scheduled_work WHERE work_id=?", (work_id,)
+            ).fetchone()
+        return dict(row) if row else None
+
     def work_for_task(self, task_id: str) -> list[dict[str, Any]]:
+
         with self._lock:
             rows = self._conn.execute(
                 "SELECT * FROM scheduled_work WHERE task_id=? ORDER BY created_at",

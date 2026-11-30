@@ -201,7 +201,53 @@ check_send_followup   re-evaluated now, against the live task and thread
   finds nothing to claim rather than preparing a parallel send.
   (`test_two_workers_interleaved_on_one_timer_send_once`)
 
+### The one race worth stating precisely
+
+"A reply beats a pending nudge" is easy to claim and easy to get subtly wrong,
+so here is exactly what is guaranteed and where the guarantee stops.
+
+**What is guaranteed.** If the agent has *accepted* an inbound reply for a
+task, no follow-up for that task is dispatched afterwards. Acceptance happens
+in `load_task`, the moment the message passes the duplicate checks — before the
+model is consulted, so the whole LLM round trip is inside the protected region
+rather than beside it. Withdrawal and the sweeper's final pre-dispatch check
+are serialized against each other by a per-task lock (`Store.task_gate`), so
+the pair "re-read the row, then commit to sending" cannot interleave with
+"cancel the row". Whichever happens first, the other one sees it.
+(`test_reply_landing_just_before_the_final_check_stops_the_nudge`)
+
+**Where it stops — three boundaries, all deliberate.**
+
+1. *Once the provider call has begun, the message is gone.* A reply that
+   arrives while the bytes are in flight does not unsend anything, and the
+   sweeper reports the nudge as **sent**, because it was. Pretending otherwise
+   would make the log disagree with the recipient's inbox.
+   (`test_reply_landing_after_commit_is_reported_as_sent_not_hidden`)
+2. *The lock is never held across the network.* It covers a few SQLite
+   statements and is released before the provider is touched, so a mail server
+   that hangs for thirty seconds cannot block an inbound reply from being
+   recorded. The cost of that choice is boundary 1, and it is the right trade:
+   the alternative is an agent that stops hearing replies whenever the network
+   is slow. (`test_the_gate_is_not_held_across_the_provider_call`)
+3. *It is a single-process guarantee.* The lock lives in one interpreter.
+   Running two sweeper processes is still safe against double-sending — that
+   comes from the `claim_work` transaction, which is in the database — but a
+   reply recorded by process A microseconds before process B re-reads its row
+   may lose that race. **The supported deployment is one sweeper process**;
+   `src/cli.py sweep` is exactly that, and the cron line below runs one.
+
+**And when the call itself breaks.** An exception from the send does not mean
+nothing was sent — a timeout can arrive after the provider accepted the
+message. So the ledger records `UNKNOWN` and a review item is raised, unless
+the tool can *prove* the action never entered its send path
+(`confirm_not_dispatched`, which the in-process sandbox can answer and a real
+Gmail adapter cannot). Nothing is retried on uncertainty: that is how one nudge
+becomes two.
+(`test_an_interrupted_dispatch_is_unknown_not_assumed_safe`,
+`test_a_provably_undispatched_call_is_rolled_back_cleanly`)
+
 ### Running the sweep
+
 
 Nothing in this repository installs a timer, and **no schedule is currently
 installed on the development machine** — the demos drive the sweeper with an

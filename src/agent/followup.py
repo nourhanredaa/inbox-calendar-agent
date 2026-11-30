@@ -460,8 +460,26 @@ class FollowUpSweeper:
         # back and nothing is dispatched. This is a cheap read, and it is the
         # only thing standing between "they replied a second ago" and a nudge
         # that crosses it in the post.
-        current = self.store.get_work(work["work_id"])
-        if current is None or current["state"] != "CLAIMED" or current["claimed_by"] != self.worker_id:
+        # The re-read and the IN_FLIGHT transition are taken together under the
+        # task gate. Separately they would still race: a reply could be recorded
+        # in the instant between "the row still looks live" and "we are now
+        # committed to sending". Holding the gate across both makes the pair
+        # atomic with respect to `cancel_followups`, which takes the same gate.
+        #
+        # The gate is released before the provider call below — a mail server
+        # that hangs for thirty seconds must never block an inbound reply from
+        # being recorded, and no SQLite transaction is held across the network.
+        with self.store.task_gate(task_id):
+            current = self.store.get_work(work["work_id"])
+            withdrawn = (
+                current is None
+                or current["state"] != "CLAIMED"
+                or current["claimed_by"] != self.worker_id
+            )
+            if not withdrawn:
+                self.store.set_action_state(key, LedgerState.IN_FLIGHT)
+
+        if withdrawn:
             self.store.set_action_state(key, LedgerState.CANCELLED_BEFORE_DISPATCH)
             reason = (current or {}).get("cancel_reason") or "work_withdrawn"
             self._trace(
@@ -474,7 +492,6 @@ class FollowUpSweeper:
             return {"work_id": work["work_id"], "task_id": task_id, "outcome": "suppressed",
                     "violations": [f"work_withdrawn:{reason}"[:120]]}
 
-        self.store.set_action_state(key, LedgerState.IN_FLIGHT)
 
         # The per-call deadline is a guard against a *hung provider*, so it is
         # measured on the real clock even when `moment` is a simulated one.
@@ -497,7 +514,23 @@ class FollowUpSweeper:
                 body=body,
                 ctx=ctx,
             )
-        except Exception as exc:  # cancellation or provider explosion
+        except Exception as exc:
+            # The call was started. An exception tells us how *our side* ended,
+            # not what the provider did with the bytes it may already have
+            # accepted: a timeout, a dropped socket or a kill signal can all
+            # arrive after a message was queued for delivery.
+            #
+            # So the provider is asked first. If it can show the send, that is
+            # the truth and the row is DONE. If it explicitly reports no such
+            # action — the only evidence that nothing was dispatched — the
+            # reservation is rolled back as CANCELLED_BEFORE_DISPATCH and the
+            # quota slot is released.
+            #
+            # Otherwise the honest answer is UNKNOWN. Recording
+            # CANCELLED_BEFORE_DISPATCH here would be a claim we cannot
+            # support, and the one it would license later is the worst one:
+            # "nothing was sent, so it is safe to send again". The row is
+            # finished without a retry and a human is given the uncertainty.
             found = self.adapters.find_action_result(key)
             if found:
                 self.store.set_action_state(
@@ -506,10 +539,39 @@ class FollowUpSweeper:
                 self.store.finish_work(work["work_id"], "DONE", reason="sent_before_cancel")
                 return {"work_id": work["work_id"], "task_id": task_id, "outcome": "sent",
                         "provider_id": found["provider_id"]}
-            self.store.set_action_state(key, LedgerState.CANCELLED_BEFORE_DISPATCH)
-            self.store.finish_work(work["work_id"], "CANCELLED", reason=str(exc)[:120])
+
+            if self._provider_denies_dispatch(key):
+                self.store.set_action_state(key, LedgerState.CANCELLED_BEFORE_DISPATCH)
+                self.store.finish_work(work["work_id"], "CANCELLED", reason=str(exc)[:120])
+                self._trace(
+                    "followup.cancelled_before_dispatch",
+                    task_id=task_id,
+                    work_id=work["work_id"],
+                    error=str(exc)[:200],
+                )
+                return {"work_id": work["work_id"], "task_id": task_id, "outcome": "suppressed",
+                        "violations": ["cancelled_before_dispatch"]}
+
+            self.store.set_action_state(
+                key, LedgerState.UNKNOWN, error_category="interrupted_after_dispatch_started"
+            )
+            self.store.finish_work(work["work_id"], "CANCELLED", reason="delivery_not_established")
+            self.store.add_review_item(
+                self.cfg.policy.account_id,
+                reason="followup_delivery_uncertain",
+                details={"task_id": task_id, "action_key": key, "error": str(exc)[:300]},
+                thread_id=work["thread_id"],
+                task_id=task_id,
+            )
+            self._trace(
+                "followup.outcome_unknown",
+                task_id=task_id,
+                work_id=work["work_id"],
+                error=str(exc)[:200],
+            )
             return {"work_id": work["work_id"], "task_id": task_id, "outcome": "suppressed",
-                    "violations": ["cancelled_before_dispatch"]}
+                    "violations": ["delivery_not_established"]}
+
 
         res = result.as_dict()
         if res.get("outcome") == "success":
@@ -553,7 +615,28 @@ class FollowUpSweeper:
         return {"work_id": work["work_id"], "task_id": task_id, "outcome": "suppressed",
                 "violations": ["delivery_not_established"]}
 
+    def _provider_denies_dispatch(self, action_key: str) -> bool:
+        """True only when the tool can *prove* nothing was dispatched.
+
+        `find_action_result` returning None is not proof: it is the same answer
+        the provider gives for "accepted but not visible yet" and for "I cannot
+        reach the provider at all". The adapter must therefore say so
+        explicitly, via an optional `confirm_not_dispatched(action_key)`.
+
+        An adapter that does not implement it gets the cautious answer. That is
+        the whole point: the default must be uncertainty, not a convenient
+        assumption that the send never happened.
+        """
+        prove = getattr(self.adapters, "confirm_not_dispatched", None)
+        if not callable(prove):
+            return False
+        try:
+            return bool(prove(action_key))
+        except Exception:
+            return False
+
     def _thread_subject(self, work: dict[str, Any], task: dict[str, Any]) -> str:
+
         """Reuse the subject this thread already has, prefixed once with "Re:".
 
         Preference order is last message in the thread, then the task

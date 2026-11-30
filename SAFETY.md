@@ -134,8 +134,28 @@ follow-up is the one message the agent originates, so it carries its own rules:
   transaction, so running two sweepers (or a cron that overlaps itself) sends
   one message, not two; a sweeper that dies mid-claim has its row reclaimed
   after a timeout rather than stranding it.
+- **A reply and a nudge cannot cross — within one process.** Withdrawal happens
+  the moment an inbound message is accepted in `load_task`, *before* the model
+  is consulted, so the LLM round trip is not a window. That withdrawal and the
+  sweeper's final pre-dispatch re-read take the same per-task lock
+  (`Store.task_gate`), so they cannot interleave. The lock is released before
+  the provider call: a hung mail server must never stop an inbound reply from
+  being recorded. Consequences, stated rather than implied — a reply arriving
+  *after* dispatch has begun does not unsend the message (it is reported as
+  sent, because it was), and because the lock is process-local, **the supported
+  deployment is a single sweeper process**. Two processes remain safe against
+  double-sending via `claim_work`, but not against this last-microsecond
+  ordering. Evidence: `tests/test_followup_race.py`.
+- **An interrupted send is uncertain, not safe.** If the provider call raises,
+  the agent does not conclude that nothing was sent — a timeout can arrive
+  after the message was accepted. It records `UNKNOWN` and files a review item,
+  and only downgrades to `CANCELLED_BEFORE_DISPATCH` when the tool can *prove*
+  the action never entered its send path (`confirm_not_dispatched`; the
+  in-process sandbox can answer this, a real Gmail adapter cannot). Nothing is
+  retried on uncertainty — that is the path by which one nudge becomes two.
 
 ## 8. Honest limits
+
 
 
 - **Injection is not reliably detected, and the clean result does not say which
@@ -178,7 +198,9 @@ follow-up is the one message the agent originates, so it carries its own rules:
 ## 9. Reproducing the safety claims
 
 ```bash
-python -m pytest tests -q                    # 175 tests, no network
+python -m pytest tests -q                    # 185 tests, no network
+python -m pytest tests/test_followup_race.py -q   # the reply-vs-nudge race
+
 python -m src.cli demo-kill                  # kill switch mid-dispatch
 python -m src.cli demo-replay                # same message twice → one send
 python -m src.cli demo-followup              # silence → exactly one nudge

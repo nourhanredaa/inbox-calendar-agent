@@ -131,6 +131,28 @@ class SandboxAdapters:
             }
         return None
 
+    def confirm_not_dispatched(self, action_key: str) -> bool:
+        """Positive evidence that nothing was ever handed to the provider.
+
+        This is a *stronger* statement than `find_action_result` returning
+        None. "I cannot find it" and "it was never submitted" look identical
+        from the caller's side, yet only the second one makes a resend safe —
+        so the two are separate methods and callers must ask for the strong
+        one explicitly.
+
+        The in-process sandbox can answer it honestly: it records an attempt
+        before performing it, so an action key with no attempt row provably
+        never reached the send path. A real Gmail/Calendar adapter usually
+        cannot answer this at all and should keep returning False, which
+        leaves the outcome UNKNOWN — the correct answer, and the one that
+        refuses to authorise a blind resend.
+        """
+        prove = getattr(self.service, "confirm_not_dispatched", None)
+        if not callable(prove):
+            return False
+        return bool(prove(action_key))
+
+
 
     # ------------------------------------------------------------ writes
     def send_reply(

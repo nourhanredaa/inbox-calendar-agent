@@ -246,7 +246,11 @@ class Store:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        # One gate per task, created on demand. Keyed by task id so two
+        # different conversations never wait on each other.
+        self._task_locks: dict[str, threading.RLock] = {}
         self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False, timeout=30)
+
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA foreign_keys=ON")
@@ -1076,7 +1080,10 @@ class Store:
         follow-up that is never sent, which is far better than one sent after
         the conversation moved on.
         """
-        with self.tx() as conn:
+        with self.task_gate(task_id), self.tx() as conn:
+            # Taken under the task gate so that this cancellation and the
+            # sweeper's final pre-dispatch re-read cannot interleave: whichever
+            # happens first, the other sees the result.
             cur = conn.execute(
                 "UPDATE scheduled_work SET state='CANCELLED', cancel_reason=?, updated_at=?"
                 " WHERE task_id=? AND state IN ('PENDING','CLAIMED')"
@@ -1086,7 +1093,39 @@ class Store:
             )
             return int(cur.rowcount)
 
+
+    @contextmanager
+    def task_gate(self, task_id: str) -> Iterator[None]:
+        """Serialize the reply/follow-up decision for one task.
+
+        Two decisions must never interleave: "an inbound reply has arrived, so
+        withdraw the nudge" and "no reply has arrived, so send the nudge". Each
+        is several statements long, so making each statement atomic is not
+        enough — the pair has to be ordered as a whole.
+
+        The gate is a process-local re-entrant lock, held for a few database
+        statements and **never across a network call**: the sweeper releases it
+        before touching the provider, so a hung mail server cannot block an
+        inbound reply from being recorded.
+
+        That scope is also the limit of the guarantee, and it is stated here
+        rather than implied: this holds for **a single agent process** (any
+        number of threads). Two OS processes sweeping the same database are
+        still safe against double-sending — that comes from the `claim_work`
+        transaction, not from this lock — but a reply recorded by process A
+        microseconds before process B re-reads its row may lose that race. The
+        supported deployment is therefore one sweeper process; `src/cli.py
+        sweep` is a single process, and the README says so.
+        """
+        lock = self._task_locks.setdefault(task_id, threading.RLock())
+        lock.acquire()
+        try:
+            yield
+        finally:
+            lock.release()
+
     def get_work(self, work_id: str) -> dict[str, Any] | None:
+
         """Read one scheduled-work row as it stands right now.
 
         Used immediately before dispatch: the sweeper holds a snapshot taken at

@@ -111,6 +111,10 @@ class SandboxService:
         #   "failure"        -> definitive failure, nothing written
         self.fail_next_event: str | None = None
         self.event_delay_s: float = 0.0
+        # Every idempotency key that ever entered a write path, recorded before
+        # the write is attempted. See `confirm_not_dispatched`.
+        self._dispatch_attempts: set[str] = set()
+
 
     def _migrate(self) -> None:
         """Defensive column adds for sandbox databases created by Milestone 1."""
@@ -209,7 +213,13 @@ class SandboxService:
         idempotency_key: str,
     ) -> ToolResult:
         """Provider-side send. Idempotency key is enforced by a unique constraint."""
+        # Recorded *before* anything can fail, so that "no attempt row exists"
+        # is real evidence that this key never entered the send path. Without
+        # this, "I see no message" would be ambiguous between "never tried"
+        # and "tried and lost" — and only the first makes a resend safe.
+        self._dispatch_attempts.add(idempotency_key)
         if self.fail_next_send == "failure":
+
             self.fail_next_send = None
             return ToolResult(ToolOutcome.DEFINITIVE_FAILURE, error_category="provider_rejected")
         if self.fail_next_send == "unknown":
@@ -250,7 +260,21 @@ class SandboxService:
             self._conn.commit()
         return ToolResult(ToolOutcome.SUCCESS, provider_id=mid, data={"deduplicated": False})
 
+    def confirm_not_dispatched(self, idempotency_key: str) -> bool:
+        """Can this provider prove the key never entered a write path?
+
+        Only the in-process sandbox can honestly answer this, because it sees
+        the moment a call begins. A remote provider cannot: the request may
+        have been accepted and the acknowledgement lost, which looks exactly
+        like never having arrived.
+
+        Returning True authorises the caller to record
+        CANCELLED_BEFORE_DISPATCH; everything else must stay UNKNOWN.
+        """
+        return idempotency_key not in self._dispatch_attempts
+
     def find_sent_by_key(self, idempotency_key: str) -> dict[str, Any] | None:
+
         with self._lock:
             row = self._conn.execute(
                 "SELECT * FROM mailbox WHERE idempotency_key=?", (idempotency_key,)

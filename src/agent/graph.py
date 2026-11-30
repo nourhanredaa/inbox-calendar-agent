@@ -273,9 +273,39 @@ def build_graph(rt: Runtime):
                 ),
             }
 
+        # The reply is accepted for this task from here on, so withdraw any
+        # outstanding nudge NOW — before the model is consulted, before any
+        # drafting, before anything that can be slow or fail. Waiting until
+        # `update_task` would leave the whole LLM round trip (seconds, and
+        # able to fail halfway) as a window in which a sweeper could still
+        # conclude the sender is silent.
+        #
+        # Two things make this safe rather than merely early. The duplicate
+        # checks immediately above mean a redelivered message cannot reach
+        # here twice — and cancellation is idempotent regardless. And the
+        # cancellation is taken under the task gate, so it cannot interleave
+        # with a sweeper's final pre-dispatch re-read: one of the two happens
+        # first, and the other sees it.
+        #
+        # Note what is deliberately *not* done here: the message is not marked
+        # processed yet. That marker is what tells the policy gate "this
+        # message has already been answered", and recording it before the
+        # answer exists would block the very reply we are about to compose.
+        withdrawn = cancel_followups(
+            store, task["task_id"], "inbound_message_received", tracer
+        )
+        if withdrawn:
+
+            tracer.emit(
+                "followup.withdrawn_on_receipt",
+                task_id=task["task_id"],
+                message_id=message_id,
+                rows=withdrawn,
+            )
 
         return {
             "task_id": task["task_id"],
+
             "task_version": task_version,
             "created_at": task["created_at"],
             "deadline": task["deadline"],
